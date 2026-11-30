@@ -4,7 +4,7 @@ import Combine
 import CoreText
 import SwiftTerm
 
-// MARK: - Color Palettes
+// MARK: - Color Palettes (10 Curated Modern Themes)
 
 struct TerminalTheme: Identifiable, Equatable {
     let id: String
@@ -106,12 +106,87 @@ struct TerminalTheme: Identifiable, Equatable {
                 stColor(0x928374), stColor(0xFB4934), stColor(0xB8BB26), stColor(0xFABD2F),
                 stColor(0x83A598), stColor(0xD3869B), stColor(0x8EC07C), stColor(0xEBDBB2)
             ]
+        ),
+        TerminalTheme(
+            id: "onedark",
+            name: "One Dark Pro",
+            background: hex(0x1E222A),
+            foreground: hex(0xABB2BF),
+            cursor: hex(0x61AFEF),
+            ansi16: [
+                stColor(0x282C34), stColor(0xE06C75), stColor(0x98C379), stColor(0xE5C07B),
+                stColor(0x61AFEF), stColor(0xC678DD), stColor(0x56B6C2), stColor(0xABB2BF),
+                stColor(0x5C6370), stColor(0xE06C75), stColor(0x98C379), stColor(0xE5C07B),
+                stColor(0x61AFEF), stColor(0xC678DD), stColor(0x56B6C2), stColor(0xFFFFFF)
+            ]
+        ),
+        TerminalTheme(
+            id: "rosepine",
+            name: "Rosé Pine",
+            background: hex(0x191724),
+            foreground: hex(0xE0DEF4),
+            cursor: hex(0xEBBCBA),
+            ansi16: [
+                stColor(0x26233A), stColor(0xEB6F92), stColor(0x31748F), stColor(0xF6C177),
+                stColor(0x9CCFD8), stColor(0xC4A7E7), stColor(0xEBBCBA), stColor(0xE0DEF4),
+                stColor(0x6E6A86), stColor(0xEB6F92), stColor(0x31748F), stColor(0xF6C177),
+                stColor(0x9CCFD8), stColor(0xC4A7E7), stColor(0xEBBCBA), stColor(0xE0DEF4)
+            ]
+        ),
+        TerminalTheme(
+            id: "solarized",
+            name: "Solarized Dark",
+            background: hex(0x002B36),
+            foreground: hex(0x839496),
+            cursor: hex(0x2AA198),
+            ansi16: [
+                stColor(0x073642), stColor(0xDC322F), stColor(0x859900), stColor(0xB58900),
+                stColor(0x268BD2), stColor(0xD33682), stColor(0x2AA198), stColor(0xEEE8D5),
+                stColor(0x002B36), stColor(0xCB4B16), stColor(0x586E75), stColor(0x657B83),
+                stColor(0x839496), stColor(0x6C71C4), stColor(0x93A1A1), stColor(0xFDF6E3)
+            ]
+        ),
+        TerminalTheme(
+            id: "cyberpunk",
+            name: "Cyberpunk Neon",
+            background: hex(0x090B10),
+            foreground: hex(0x00FFCC),
+            cursor: hex(0xFF007F),
+            ansi16: [
+                stColor(0x121521), stColor(0xFF0055), stColor(0x00FF9C), stColor(0xFFE600),
+                stColor(0x00B8FF), stColor(0xD600FF), stColor(0x00FFF9), stColor(0xD7E5F0),
+                stColor(0x3B4261), stColor(0xFF4D88), stColor(0x4DFFBE), stColor(0xFFF04D),
+                stColor(0x4DCDFF), stColor(0xE34DFF), stColor(0x66FFFC), stColor(0xFFFFFF)
+            ]
         )
     ]
 
     static func named(_ id: String) -> TerminalTheme {
         allThemes.first(where: { $0.id == id }) ?? allThemes[0]
     }
+}
+
+// MARK: - Split Axis & Command Snippets
+
+enum TerminalSplitAxis: String, Codable, CaseIterable {
+    case horizontal // Side-by-side (Left | Right)
+    case vertical   // Top / Bottom
+}
+
+struct TerminalSnippet: Identifiable, Codable, Equatable {
+    var id: String = UUID().uuidString
+    var title: String
+    var command: String
+    var icon: String = "terminal"
+
+    static let defaults: [TerminalSnippet] = [
+        TerminalSnippet(id: "nvim", title: "nvim", command: "nvim .", icon: "chevron.left.forwardslash.chevron.right"),
+        TerminalSnippet(id: "lazygit", title: "lazygit", command: "lazygit", icon: "arrow.triangle.branch"),
+        TerminalSnippet(id: "git-status", title: "git status", command: "git status -sb", icon: "checkmark.circle"),
+        TerminalSnippet(id: "top", title: "htop / top", command: "command -v btop >/dev/null && btop || (command -v htop >/dev/null && htop || top)", icon: "waveform.path.ecg"),
+        TerminalSnippet(id: "ports", title: "ports", command: "lsof -iTCP -sTCP:LISTEN -P -n", icon: "network"),
+        TerminalSnippet(id: "ip", title: "my ip", command: "curl -s ifconfig.me && echo", icon: "globe")
+    ]
 }
 
 // MARK: - Preferences
@@ -123,8 +198,8 @@ struct TerminalPreferences: Codable, Equatable {
     var tuiAppFontName: String = "Same as Primary" // Specific font for nvim / vim / htop / lazygit
     var nerdFallbackFontName: String = "Hack Nerd Font Mono"
     var opacity: Double = 0.88
-    var panelWidth: Double = 700
-    var panelHeight: Double = 360
+    var panelWidth: Double = 720
+    var panelHeight: Double = 380
     var isDockedUnderNotch: Bool = true
     var alwaysOnTopFullScreen: Bool = true
     var singleScreenOnly: Bool = false
@@ -137,6 +212,13 @@ struct TerminalPreferences: Codable, Equatable {
     var bellStyle: String = "visual"            // "none", "visual", "sound", "soundAndVisual"
     var optionAsMeta: Bool = true
     var allowMouseReporting: Bool = true
+    var copyOnSelect: Bool = false
+    var padding: Double = 8.0                   // 4 ... 18
+    var showStatusBar: Bool = true
+    var showSnippetsBar: Bool = true
+    var shellPath: String = "auto"              // "auto" ($SHELL), "/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish", or custom
+    var startupCommand: String = ""
+    var snippets: [TerminalSnippet] = TerminalSnippet.defaults
 
     init() {}
 
@@ -148,8 +230,8 @@ struct TerminalPreferences: Codable, Equatable {
         tuiAppFontName = try c.decodeIfPresent(String.self, forKey: .tuiAppFontName) ?? "Same as Primary"
         nerdFallbackFontName = try c.decodeIfPresent(String.self, forKey: .nerdFallbackFontName) ?? "Hack Nerd Font Mono"
         opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.88
-        panelWidth = try c.decodeIfPresent(Double.self, forKey: .panelWidth) ?? 700
-        panelHeight = try c.decodeIfPresent(Double.self, forKey: .panelHeight) ?? 360
+        panelWidth = try c.decodeIfPresent(Double.self, forKey: .panelWidth) ?? 720
+        panelHeight = try c.decodeIfPresent(Double.self, forKey: .panelHeight) ?? 380
         isDockedUnderNotch = try c.decodeIfPresent(Bool.self, forKey: .isDockedUnderNotch) ?? true
         alwaysOnTopFullScreen = try c.decodeIfPresent(Bool.self, forKey: .alwaysOnTopFullScreen) ?? true
         singleScreenOnly = try c.decodeIfPresent(Bool.self, forKey: .singleScreenOnly) ?? false
@@ -162,50 +244,104 @@ struct TerminalPreferences: Codable, Equatable {
         bellStyle = try c.decodeIfPresent(String.self, forKey: .bellStyle) ?? "visual"
         optionAsMeta = try c.decodeIfPresent(Bool.self, forKey: .optionAsMeta) ?? true
         allowMouseReporting = try c.decodeIfPresent(Bool.self, forKey: .allowMouseReporting) ?? true
+        copyOnSelect = try c.decodeIfPresent(Bool.self, forKey: .copyOnSelect) ?? false
+        padding = try c.decodeIfPresent(Double.self, forKey: .padding) ?? 8.0
+        showStatusBar = try c.decodeIfPresent(Bool.self, forKey: .showStatusBar) ?? true
+        showSnippetsBar = try c.decodeIfPresent(Bool.self, forKey: .showSnippetsBar) ?? true
+        shellPath = try c.decodeIfPresent(String.self, forKey: .shellPath) ?? "auto"
+        startupCommand = try c.decodeIfPresent(String.self, forKey: .startupCommand) ?? ""
+        snippets = try c.decodeIfPresent([TerminalSnippet].self, forKey: .snippets) ?? TerminalSnippet.defaults
     }
 }
 
-// MARK: - Persistent Terminal Tab Session
+// MARK: - Persistent Terminal Tab Session (Supports Optional Split Pane)
 
 final class TerminalTabSession: NSObject, Identifiable, ObservableObject, LocalProcessTerminalViewDelegate {
     let id = UUID()
+    let index: Int
     @Published var title: String
+    @Published var customTitle: String? = nil
     @Published var currentDirectory: String
+    @Published var gitBranch: String? = nil
+    @Published var gitDirty: Bool = false
+    @Published var cols: Int = 80
+    @Published var rows: Int = 24
     @Published var isRunning: Bool = true
     @Published var isTUIAppActive: Bool = false
+
+    // Split Pane Support
+    @Published var splitPane: TerminalTabSession? = nil
+    @Published var splitAxis: TerminalSplitAxis = .horizontal
+    @Published var isSplitPaneFocused: Bool = false
+    @Published var splitRatio: Double = 0.5
 
     let terminalView: LocalProcessTerminalView
     private weak var service: TerminalService?
 
-    @MainActor
-    init(index: Int, service: TerminalService, startDirectory: String? = nil) {
-        self.title = "zsh \(index)"
+    var displayTitle: String {
+        if let custom = customTitle, !custom.isEmpty {
+            return custom
+        }
+        return title
+    }
+
+    var shortDirectory: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        self.currentDirectory = startDirectory ?? home
+        if currentDirectory == home { return "~" }
+        if currentDirectory.hasPrefix(home + "/") {
+            return "~" + currentDirectory.dropFirst(home.count)
+        }
+        return currentDirectory
+    }
+
+    var focusedSession: TerminalTabSession {
+        if isSplitPaneFocused, let split = splitPane {
+            return split
+        }
+        return self
+    }
+
+    @MainActor
+    init(index: Int, service: TerminalService, startDirectory: String? = nil, runStartupCommand: Bool = true) {
+        self.index = index
+        let resolvedShell = service.resolvedShellExecutable()
+        let shellName = URL(fileURLWithPath: resolvedShell).lastPathComponent
+        self.title = "\(shellName) \(index)"
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let initialDir = (startDirectory != nil && FileManager.default.fileExists(atPath: startDirectory!)) ? startDirectory! : home
+        self.currentDirectory = initialDir
         self.service = service
         self.terminalView = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 680, height: 320))
         super.init()
 
         terminalView.processDelegate = self
-        terminalView.optionAsMetaKey = true
-        terminalView.allowMouseReporting = true
+        terminalView.optionAsMetaKey = service.prefs.optionAsMeta
+        terminalView.allowMouseReporting = service.prefs.allowMouseReporting
         terminalView.customBlockGlyphs = true
 
         service.applyAppearance(to: self)
-        launchShell()
+        launchShell(runStartupCommand: runStartupCommand)
+        refreshGitStatus()
     }
 
-    func launchShell() {
-        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+    @MainActor
+    func launchShell(runStartupCommand: Bool = true) {
+        let shell = service?.resolvedShellExecutable() ?? (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
         let shellName = URL(fileURLWithPath: shell).lastPathComponent
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["TERM_PROGRAM"] = "NotchPulse"
         if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }
+        // Ensure Homebrew paths are available inside GUI-launched shells
+        let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        if !existingPath.contains("/opt/homebrew/bin") {
+            env["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + existingPath
+        }
         let envStrings = env.map { "\($0.key)=\($0.value)" }
 
         isRunning = true
+        title = "\(shellName) \(index)"
         terminalView.startProcess(
             executable: shell,
             args: ["-l"],
@@ -213,16 +349,174 @@ final class TerminalTabSession: NSObject, Identifiable, ObservableObject, LocalP
             execName: "-\(shellName)",
             currentDirectory: currentDirectory
         )
+
+        if runStartupCommand,
+           let cmd = service?.prefs.startupCommand.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cmd.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.sendCommand(cmd)
+            }
+        }
+    }
+
+    @MainActor
+    func restartShell() {
+        terminalView.terminate()
+        terminalView.feed(text: "\u{1B}[2J\u{1B}[H")
+        launchShell(runStartupCommand: false)
     }
 
     func terminateProcess() {
         isRunning = false
+        splitPane?.terminateProcess()
         terminalView.terminate()
+    }
+
+    @MainActor
+    func sendCommand(_ command: String, execute: Bool = true) {
+        let payload = execute ? (command + "\n") : command
+        let bytes = Array(payload.utf8)
+        terminalView.send(data: bytes[...])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.probeWorkingDirectoryAndGit()
+        }
+    }
+
+    @MainActor
+    func sendControlByte(_ byte: UInt8) {
+        let bytes: [UInt8] = [byte]
+        terminalView.send(data: bytes[...])
+    }
+
+    @MainActor
+    func clearBuffer() {
+        // Clear scrollback + screen, then send Ctrl+L to redraw prompt
+        terminalView.feed(text: "\u{1B}[2J\u{1B}[3J\u{1B}[H")
+        sendControlByte(0x0C)
+    }
+
+    @MainActor
+    func copyAllVisibleText() {
+        terminalView.selectAll(nil)
+        terminalView.copy(self)
+    }
+
+    // MARK: - Split Management
+
+    @MainActor
+    func openSplit(axis: TerminalSplitAxis) {
+        guard let service else { return }
+        splitAxis = axis
+        if splitPane == nil {
+            let child = TerminalTabSession(
+                index: index,
+                service: service,
+                startDirectory: currentDirectory,
+                runStartupCommand: false
+            )
+            splitPane = child
+        }
+        isSplitPaneFocused = true
+    }
+
+    @MainActor
+    func closeSplit() {
+        splitPane?.terminateProcess()
+        splitPane = nil
+        isSplitPaneFocused = false
+    }
+
+    // MARK: - Working Directory & Git Branch Probe
+
+    func probeWorkingDirectoryAndGit() {
+        let pid = terminalView.process?.shellPid ?? 0
+        let fallbackDir = currentDirectory
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            var detectedDir = fallbackDir
+            if pid > 0, let lsofDir = Self.readProcessCwd(pid: pid), !lsofDir.isEmpty {
+                detectedDir = lsofDir
+            }
+            let gitInfo = Self.readGitStatus(in: detectedDir)
+            DispatchQueue.main.async {
+                if self.currentDirectory != detectedDir {
+                    self.currentDirectory = detectedDir
+                }
+                self.gitBranch = gitInfo.branch
+                self.gitDirty = gitInfo.dirty
+            }
+        }
+    }
+
+    func refreshGitStatus() {
+        let dir = currentDirectory
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let gitInfo = Self.readGitStatus(in: dir)
+            DispatchQueue.main.async {
+                self?.gitBranch = gitInfo.branch
+                self?.gitDirty = gitInfo.dirty
+            }
+        }
+    }
+
+    nonisolated private static func readProcessCwd(pid: pid_t) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        proc.arguments = ["-a", "-p", "\(pid)", "-d", "cwd", "-Fn"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard let out = String(data: data, encoding: .utf8) else { return nil }
+            for line in out.split(separator: "\n") where line.hasPrefix("n/") {
+                return String(line.dropFirst())
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    nonisolated private static func readGitStatus(in directory: String) -> (branch: String?, dirty: Bool) {
+        guard FileManager.default.fileExists(atPath: directory) else { return (nil, false) }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["-C", directory, "status", "--porcelain", "-b"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return (nil, false) }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard let out = String(data: data, encoding: .utf8) else { return (nil, false) }
+            let lines = out.split(separator: "\n", omittingEmptySubsequences: true)
+            guard let first = lines.first, first.hasPrefix("## ") else { return (nil, false) }
+            var branchPart = String(first.dropFirst(3))
+            if let dotRange = branchPart.range(of: "...") {
+                branchPart = String(branchPart[..<dotRange.lowerBound])
+            } else if let spaceIdx = branchPart.firstIndex(of: " ") {
+                branchPart = String(branchPart[..<spaceIdx])
+            }
+            let dirty = lines.count > 1
+            return (branchPart, dirty)
+        } catch {
+            return (nil, false)
+        }
     }
 
     // MARK: - LocalProcessTerminalViewDelegate
 
-    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
+    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {
+        DispatchQueue.main.async {
+            self.cols = newCols
+            self.rows = newRows
+        }
+    }
 
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -230,21 +524,35 @@ final class TerminalTabSession: NSObject, Identifiable, ObservableObject, LocalP
         DispatchQueue.main.async {
             self.title = clean
             let lower = clean.lowercased()
-            let tuiKeywords = ["nvim", "vim", "vi ", "htop", "btop", "lazygit", "tmux", "ranger", "yazi", "less", "man "]
+            let tuiKeywords = ["nvim", "vim", "vi ", "htop", "btop", "lazygit", "tmux", "ranger", "yazi", "less", "man ", "k9s", "claude"]
             let nowTUI = tuiKeywords.contains(where: { lower.contains($0) })
             if self.isTUIAppActive != nowTUI {
                 self.isTUIAppActive = nowTUI
                 self.service?.applyFont(to: self)
             }
+            self.probeWorkingDirectoryAndGit()
         }
     }
 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
         guard let dir = directory, !dir.isEmpty else { return }
-        let cleaned = dir.replacingOccurrences(of: "file://", with: "").removingPercentEncoding ?? dir
-        DispatchQueue.main.async {
-            self.currentDirectory = cleaned
+        var cleaned = dir
+        if let url = URL(string: dir), url.scheme == "file" {
+            cleaned = url.path
+        } else {
+            cleaned = dir.replacingOccurrences(of: "file://", with: "").removingPercentEncoding ?? dir
         }
+        DispatchQueue.main.async {
+            if FileManager.default.fileExists(atPath: cleaned) {
+                self.currentDirectory = cleaned
+                self.refreshGitStatus()
+            }
+        }
+    }
+
+    func selectionFinished(source: TerminalView) {
+        guard service?.prefs.copyOnSelect == true else { return }
+        source.copy(self)
     }
 
     func processTerminated(source: TerminalView, exitCode: Int32?) {
@@ -255,7 +563,7 @@ final class TerminalTabSession: NSObject, Identifiable, ObservableObject, LocalP
     }
 }
 
-// MARK: - Terminal Service (Session Manager + Fonts + Themes)
+// MARK: - Terminal Service (Session Manager + Fonts + Themes + Tools)
 
 final class TerminalService: ObservableObject {
     @Published var tabs: [TerminalTabSession] = []
@@ -279,6 +587,11 @@ final class TerminalService: ObservableObject {
         return tabs.first
     }
 
+    @MainActor
+    var activeFocusedPane: TerminalTabSession? {
+        activeTab?.focusedSession
+    }
+
     var currentTheme: TerminalTheme {
         TerminalTheme.named(prefs.themeID)
     }
@@ -288,7 +601,6 @@ final class TerminalService: ObservableObject {
         self.prefs = loaded
         self.availableMonospaceFonts = Self.discoverMonospaceFonts()
 
-        // Auto-select an installed Nerd Font for nvim / TUI apps & new installs so LazyVim icons render out of the box
         let firstNerdFont = availableMonospaceFonts.first(where: { $0.lowercased().contains("nerd") })
         if !FileManager.default.fileExists(atPath: prefsURL.path), let nerd = firstNerdFont {
             prefs.fontName = nerd
@@ -298,6 +610,17 @@ final class TerminalService: ObservableObject {
         if prefs.tuiAppFontName == "Same as Primary", let nerd = firstNerdFont {
             prefs.tuiAppFontName = nerd
         }
+    }
+
+    func resolvedShellExecutable() -> String {
+        let p = prefs.shellPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.isEmpty || p == "auto" {
+            return ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        }
+        if FileManager.default.isExecutableFile(atPath: p) {
+            return p
+        }
+        return ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
     }
 
     @MainActor
@@ -311,11 +634,17 @@ final class TerminalService: ObservableObject {
     @discardableResult
     func createNewTab(directory: String? = nil) -> TerminalTabSession {
         tabCounter += 1
-        let startDir = directory ?? activeTab?.currentDirectory
+        let startDir = directory ?? activeFocusedPane?.currentDirectory
         let session = TerminalTabSession(index: tabCounter, service: self, startDirectory: startDir)
         tabs.append(session)
         activeTabID = session.id
         return session
+    }
+
+    @MainActor
+    @discardableResult
+    func duplicateTab(_ tab: TerminalTabSession) -> TerminalTabSession {
+        createNewTab(directory: tab.focusedSession.currentDirectory)
     }
 
     @MainActor
@@ -334,11 +663,93 @@ final class TerminalService: ObservableObject {
     }
 
     @MainActor
+    func closeOtherTabs(keeping id: UUID) {
+        let others = tabs.filter { $0.id != id }
+        for t in others {
+            t.terminateProcess()
+        }
+        tabs.removeAll { $0.id != id }
+        activeTabID = id
+    }
+
+    @MainActor
+    func selectNextTab() {
+        guard tabs.count > 1, let currentID = activeTab?.id,
+              let idx = tabs.firstIndex(where: { $0.id == currentID }) else { return }
+        activeTabID = tabs[(idx + 1) % tabs.count].id
+    }
+
+    @MainActor
+    func selectPreviousTab() {
+        guard tabs.count > 1, let currentID = activeTab?.id,
+              let idx = tabs.firstIndex(where: { $0.id == currentID }) else { return }
+        activeTabID = tabs[(idx - 1 + tabs.count) % tabs.count].id
+    }
+
+    @MainActor
+    func adjustFontSize(delta: Double) {
+        updatePreferences {
+            if delta == 0 {
+                $0.fontSize = 13.0
+            } else {
+                $0.fontSize = max(10, min(24, $0.fontSize + delta))
+            }
+        }
+    }
+
+    // MARK: - Snippets & Directory Helpers
+
+    @MainActor
+    func addSnippet(title: String, command: String, icon: String = "terminal") {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, !cleanCmd.isEmpty else { return }
+        updatePreferences {
+            $0.snippets.append(TerminalSnippet(title: cleanTitle, command: cleanCmd, icon: icon))
+        }
+    }
+
+    @MainActor
+    func removeSnippet(_ id: String) {
+        updatePreferences {
+            $0.snippets.removeAll { $0.id == id }
+        }
+    }
+
+    @MainActor
+    func resetDefaultSnippets() {
+        updatePreferences {
+            $0.snippets = TerminalSnippet.defaults
+        }
+    }
+
+    func openDirectoryInFinder(_ path: String) {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+    }
+
+    func copyDirectoryPath(_ path: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
+
+    func openDirectoryInEditor(_ path: String, appName: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", appName, path]
+        try? proc.run()
+    }
+
+    // MARK: - Appearance & Fonts
+
+    @MainActor
     func updatePreferences(_ mutate: (inout TerminalPreferences) -> Void) {
         mutate(&prefs)
         savePreferences()
         for tab in tabs {
             applyAppearance(to: tab)
+            if let split = tab.splitPane {
+                applyAppearance(to: split)
+            }
         }
     }
 
@@ -418,7 +829,6 @@ final class TerminalService: ObservableObject {
         if let f = NSFont(name: name, size: size) {
             return f
         }
-        // Try matching by family name via NSFontManager
         let members = NSFontManager.shared.availableMembers(ofFontFamily: name) ?? []
         if let first = members.first, let psName = first[0] as? String, let f = NSFont(name: psName, size: size) {
             return f

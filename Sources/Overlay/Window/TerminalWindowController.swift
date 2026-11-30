@@ -1,12 +1,23 @@
 import AppKit
 import SwiftUI
 import Combine
+import Carbon
 
 final class TerminalFloatingPanel: NSPanel {
+    var onShortcut: ((NSEvent) -> Bool)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let onShortcut, onShortcut(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
+@MainActor
 final class TerminalWindowController: NSWindowController {
     private static var shared: TerminalWindowController?
 
@@ -18,15 +29,23 @@ final class TerminalWindowController: NSWindowController {
     private var resizeStartMouse: NSPoint? = nil
     private var resizeStartFrame: NSRect? = nil
 
-    static func toggle(appState: AppState) {
-        if let existing = shared, existing.window?.isVisible == true {
-            existing.hidePanel()
-        } else {
-            show(appState: appState)
+    nonisolated static func toggle(appState: AppState) {
+        Task { @MainActor in
+            if let existing = shared, existing.window?.isVisible == true {
+                existing.hidePanel()
+            } else {
+                showOnMain(appState: appState)
+            }
         }
     }
 
-    static func show(appState: AppState) {
+    nonisolated static func show(appState: AppState) {
+        Task { @MainActor in
+            showOnMain(appState: appState)
+        }
+    }
+
+    private static func showOnMain(appState: AppState) {
         let controller: TerminalWindowController
         if let existing = shared {
             controller = existing
@@ -43,17 +62,18 @@ final class TerminalWindowController: NSWindowController {
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
         appState.terminalService.isWindowVisible = true
+        appState.terminalService.activeFocusedPane?.probeWorkingDirectoryAndGit()
 
         // Focus the active SwiftTerm view so user can type immediately
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            if let tv = appState.terminalService.activeTab?.terminalView {
-                controller.window?.makeFirstResponder(tv)
-            }
+            controller.focusActivePane()
         }
     }
 
-    static func hide() {
-        shared?.hidePanel()
+    nonisolated static func hide() {
+        Task { @MainActor in
+            shared?.hidePanel()
+        }
     }
 
     private init(appState: AppState) {
@@ -72,9 +92,13 @@ final class TerminalWindowController: NSWindowController {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
-        panel.isMovableByWindowBackground = false // Handled cleanly by our header drag gesture
+        panel.isMovableByWindowBackground = false
 
         super.init(window: panel)
+
+        panel.onShortcut = { [weak self] event in
+            self?.handlePanelKeyEquivalent(event) ?? false
+        }
 
         let root = TerminalPanelRootView(
             terminalService: appState.terminalService,
@@ -85,7 +109,8 @@ final class TerminalWindowController: NSWindowController {
             onResizeChanged: { [weak self] in self?.handleScreenResizeChanged() },
             onResizeEnded: { [weak self] in self?.handleScreenResizeEnded() },
             onBehaviorChanged: { [weak self] in self?.applyWindowBehavior() },
-            onSizePreset: { [weak self] w, h in self?.setSize(width: w, height: h) }
+            onSizePreset: { [weak self] w, h in self?.setSize(width: w, height: h) },
+            onFocusActivePane: { [weak self] in self?.focusActivePane() }
         )
 
         let hosting = NSHostingView(rootView: root)
@@ -99,6 +124,95 @@ final class TerminalWindowController: NSWindowController {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func focusActivePane() {
+        if let tv = terminalService.activeFocusedPane?.terminalView {
+            window?.makeFirstResponder(tv)
+        }
+    }
+
+    @MainActor
+    private func handlePanelKeyEquivalent(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command) else { return false }
+        let hasShift = flags.contains(.shift)
+        let hasOption = flags.contains(.option)
+        let hasControl = flags.contains(.control)
+        guard !hasOption, !hasControl else { return false }
+
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        // Cmd+T -> New Tab
+        if !hasShift && chars == "t" {
+            _ = terminalService.createNewTab()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { self.focusActivePane() }
+            return true
+        }
+        // Cmd+W -> Close Split or Close Active Tab
+        if !hasShift && chars == "w" {
+            if let tab = terminalService.activeTab {
+                if tab.splitPane != nil {
+                    tab.closeSplit()
+                    focusActivePane()
+                } else {
+                    terminalService.closeTab(tab.id)
+                    if terminalService.tabs.isEmpty {
+                        hidePanel()
+                    } else {
+                        focusActivePane()
+                    }
+                }
+            }
+            return true
+        }
+        // Cmd+D -> Split Right | Cmd+Shift+D -> Split Down
+        if chars == "d" {
+            if let tab = terminalService.activeTab {
+                tab.openSplit(axis: hasShift ? .vertical : .horizontal)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { self.focusActivePane() }
+            }
+            return true
+        }
+        // Cmd+K -> Clear Buffer
+        if !hasShift && chars == "k" {
+            terminalService.activeFocusedPane?.clearBuffer()
+            return true
+        }
+        // Cmd+Shift+[ or ] -> Previous / Next Tab
+        if hasShift && (chars == "[" || chars == "{") {
+            terminalService.selectPreviousTab()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self.focusActivePane() }
+            return true
+        }
+        if hasShift && (chars == "]" || chars == "}") {
+            terminalService.selectNextTab()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self.focusActivePane() }
+            return true
+        }
+        // Cmd + / = / - / 0 -> Font Zoom
+        if chars == "=" || chars == "+" {
+            terminalService.adjustFontSize(delta: 1)
+            return true
+        }
+        if !hasShift && chars == "-" {
+            terminalService.adjustFontSize(delta: -1)
+            return true
+        }
+        if !hasShift && chars == "0" {
+            terminalService.adjustFontSize(delta: 0)
+            return true
+        }
+        // Cmd+1 ... Cmd+9 -> Direct Tab Selection
+        if !hasShift, let num = Int(chars), (1...9).contains(num) {
+            let idx = num - 1
+            if idx < terminalService.tabs.count {
+                terminalService.activeTabID = terminalService.tabs[idx].id
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self.focusActivePane() }
+            }
+            return true
+        }
+        return false
     }
 
     func hidePanel() {
@@ -121,10 +235,8 @@ final class TerminalWindowController: NSWindowController {
             behavior.insert(.fullScreenAuxiliary)
         }
         if p.singleScreenOnly {
-            // Stay on the single desktop/space where opened
             behavior.insert(.moveToActiveSpace)
         } else {
-            // Follow across all desktops & full-screen spaces
             behavior.insert(.canJoinAllSpaces)
         }
         window.collectionBehavior = behavior
@@ -141,8 +253,8 @@ final class TerminalWindowController: NSWindowController {
 
     func setSize(width: Double, height: Double) {
         terminalService.updatePreferences {
-            $0.panelWidth = max(460, min(1200, width))
-            $0.panelHeight = max(220, min(720, height))
+            $0.panelWidth = max(460, min(1400, width))
+            $0.panelHeight = max(220, min(860, height))
         }
         applyFrame(animated: true)
     }
@@ -209,10 +321,10 @@ final class TerminalWindowController: NSWindowController {
         }
         guard let startMouse = resizeStartMouse, let startFrame = resizeStartFrame else { return }
         let dw = mouse.x - startMouse.x
-        let dh = startMouse.y - mouse.y // Screen Y increases upward; dragging down decreases mouse.y -> increases height
+        let dh = startMouse.y - mouse.y
 
-        let newW = max(460, min(1200, startFrame.width + dw))
-        let newH = max(220, min(720, startFrame.height + dh))
+        let newW = max(460, min(1400, startFrame.width + dw))
+        let newH = max(220, min(860, startFrame.height + dh))
         var frame = startFrame
         frame.size = NSSize(width: newW, height: newH)
         frame.origin.y = startFrame.maxY - newH
@@ -235,6 +347,7 @@ final class TerminalWindowController: NSWindowController {
 
 private struct SwiftTermHostView: NSViewRepresentable {
     let session: TerminalTabSession
+    let isFocused: Bool
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -248,8 +361,12 @@ private struct SwiftTermHostView: NSViewRepresentable {
         if session.terminalView.superview !== nsView {
             attachTerminalView(to: nsView)
         }
-        DispatchQueue.main.async {
-            nsView.window?.makeFirstResponder(session.terminalView)
+        if isFocused {
+            DispatchQueue.main.async {
+                if nsView.window?.firstResponder !== session.terminalView {
+                    nsView.window?.makeFirstResponder(session.terminalView)
+                }
+            }
         }
     }
 
@@ -267,7 +384,7 @@ private struct SwiftTermHostView: NSViewRepresentable {
     }
 }
 
-// MARK: - Minimal Frosted Terminal Panel UI
+// MARK: - Rich Frosted Terminal Panel UI
 
 private struct TerminalPanelRootView: View {
     @ObservedObject var terminalService: TerminalService
@@ -280,8 +397,14 @@ private struct TerminalPanelRootView: View {
     let onResizeEnded: () -> Void
     let onBehaviorChanged: () -> Void
     let onSizePreset: (Double, Double) -> Void
+    let onFocusActivePane: () -> Void
 
     @State private var showOptions: Bool = false
+    @State private var showAddSnippetPopover: Bool = false
+    @State private var newSnippetTitle: String = ""
+    @State private var newSnippetCommand: String = ""
+    @State private var renamingTab: TerminalTabSession? = nil
+    @State private var renameText: String = ""
 
     var body: some View {
         let theme = terminalService.currentTheme
@@ -306,44 +429,238 @@ private struct TerminalPanelRootView: View {
             VStack(spacing: 0) {
                 topTabAndControlBar
                 Divider().overlay(Color.white.opacity(0.08))
+
+                if terminalService.prefs.showSnippetsBar {
+                    quickSnippetsBar
+                    Divider().overlay(Color.white.opacity(0.06))
+                }
+
                 terminalContentArea
+
+                if terminalService.prefs.showStatusBar, let active = terminalService.activeTab {
+                    Divider().overlay(Color.white.opacity(0.08))
+                    TerminalStatusBarView(
+                        tab: active,
+                        pane: active.focusedSession,
+                        terminalService: terminalService,
+                        onFocusActivePane: onFocusActivePane
+                    )
+                }
             }
             .clipShape(shape)
 
-            // Subtle bottom-right drag-to-resize grip
             resizeCornerHandle
         }
         .preferredColorScheme(.dark)
+        .sheet(item: $renamingTab) { tab in
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Rename Terminal Tab")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+                TextField("Custom tab title (leave empty for auto)", text: $renameText)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Button("Auto Title") {
+                        tab.customTitle = nil
+                        renamingTab = nil
+                    }
+                    Spacer()
+                    Button("Cancel") {
+                        renamingTab = nil
+                    }
+                    Button("Save") {
+                        let clean = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        tab.customTitle = clean.isEmpty ? nil : clean
+                        renamingTab = nil
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(16)
+            .frame(width: 300)
+            .preferredColorScheme(.dark)
+        }
     }
+
+    // MARK: - Top Tab & Control Bar
 
     private var topTabAndControlBar: some View {
         HStack(spacing: 6) {
-            // Draggable Tabs Strip
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     ForEach(terminalService.tabs) { tab in
-                        terminalTabPill(tab)
+                        TerminalTabPillView(
+                            tab: tab,
+                            isActive: terminalService.activeTabID == tab.id,
+                            onSelect: {
+                                terminalService.activeTabID = tab.id
+                                onFocusActivePane()
+                            },
+                            onClose: {
+                                terminalService.closeTab(tab.id)
+                                if terminalService.tabs.isEmpty {
+                                    onHide()
+                                } else {
+                                    onFocusActivePane()
+                                }
+                            },
+                            onRename: {
+                                renameText = tab.customTitle ?? tab.title
+                                renamingTab = tab
+                            },
+                            onDuplicate: {
+                                _ = terminalService.duplicateTab(tab)
+                                onFocusActivePane()
+                            },
+                            onSplitRight: {
+                                terminalService.activeTabID = tab.id
+                                tab.openSplit(axis: .horizontal)
+                                onFocusActivePane()
+                            },
+                            onSplitDown: {
+                                terminalService.activeTabID = tab.id
+                                tab.openSplit(axis: .vertical)
+                                onFocusActivePane()
+                            },
+                            onCloseSplit: {
+                                tab.closeSplit()
+                                onFocusActivePane()
+                            },
+                            onClear: {
+                                tab.focusedSession.clearBuffer()
+                            },
+                            onRestart: {
+                                tab.focusedSession.restartShell()
+                                onFocusActivePane()
+                            },
+                            onCloseOthers: {
+                                terminalService.closeOtherTabs(keeping: tab.id)
+                                onFocusActivePane()
+                            }
+                        )
                     }
 
                     Button {
                         _ = terminalService.createNewTab()
+                        onFocusActivePane()
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(Color.white.opacity(0.7))
+                            .foregroundColor(Color.white.opacity(0.75))
                             .frame(width: 22, height: 22)
                             .background(Circle().fill(Color.white.opacity(0.08)))
                     }
                     .buttonStyle(.plain)
-                    .help("New Terminal Tab")
+                    .help("New Terminal Tab (⌘T)")
                 }
                 .padding(.vertical, 2)
             }
 
             Spacer(minLength: 4)
 
-            // Quick Placement & Window Mode Controls
             HStack(spacing: 4) {
+                // Split Pane Menu / Toggle
+                Menu {
+                    Button {
+                        terminalService.activeTab?.openSplit(axis: .horizontal)
+                        onFocusActivePane()
+                    } label: {
+                        Label("Split Right (⌘D)", systemImage: "rectangle.split.2x1")
+                    }
+                    Button {
+                        terminalService.activeTab?.openSplit(axis: .vertical)
+                        onFocusActivePane()
+                    } label: {
+                        Label("Split Down (⌘⇧D)", systemImage: "rectangle.split.1x2")
+                    }
+                    if terminalService.activeTab?.splitPane != nil {
+                        Divider()
+                        Button(role: .destructive) {
+                            terminalService.activeTab?.closeSplit()
+                            onFocusActivePane()
+                        } label: {
+                            Label("Close Split Pane", systemImage: "xmark.rectangle")
+                        }
+                    }
+                } label: {
+                    let hasSplit = terminalService.activeTab?.splitPane != nil
+                    Image(systemName: "rectangle.split.2x1")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(hasSplit ? .cyan : Color.white.opacity(0.7))
+                        .frame(width: 24, height: 22)
+                        .background(Capsule().fill(hasSplit ? Color.cyan.opacity(0.18) : Color.white.opacity(0.07)))
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 24, height: 22)
+                .help("Split Terminal Pane (⌘D / ⌘⇧D)")
+
+                // Toggle Quick Snippets Bar
+                Button {
+                    terminalService.updatePreferences { $0.showSnippetsBar.toggle() }
+                } label: {
+                    let on = terminalService.prefs.showSnippetsBar
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(on ? .yellow : Color.white.opacity(0.55))
+                        .frame(width: 24, height: 22)
+                        .background(Capsule().fill(on ? Color.yellow.opacity(0.16) : Color.white.opacity(0.07)))
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Quick Command Snippets Bar")
+
+                // Quick Terminal Actions Menu
+                Menu {
+                    Button {
+                        terminalService.activeFocusedPane?.clearBuffer()
+                    } label: {
+                        Label("Clear Screen & Scrollback (⌘K)", systemImage: "eraser")
+                    }
+                    Button {
+                        terminalService.activeFocusedPane?.copyAllVisibleText()
+                    } label: {
+                        Label("Copy All Terminal Text", systemImage: "doc.on.doc")
+                    }
+                    Divider()
+                    Button {
+                        terminalService.activeFocusedPane?.sendControlByte(0x03)
+                    } label: {
+                        Label("Send Interrupt (Ctrl+C)", systemImage: "stop.circle")
+                    }
+                    Button {
+                        terminalService.activeFocusedPane?.sendControlByte(0x04)
+                    } label: {
+                        Label("Send EOF (Ctrl+D)", systemImage: "eject")
+                    }
+                    Button {
+                        terminalService.activeFocusedPane?.restartShell()
+                        onFocusActivePane()
+                    } label: {
+                        Label("Restart Shell Session", systemImage: "arrow.clockwise")
+                    }
+                    Divider()
+                    if let dir = terminalService.activeFocusedPane?.currentDirectory {
+                        Button {
+                            terminalService.openDirectoryInFinder(dir)
+                        } label: {
+                            Label("Open Working Directory in Finder", systemImage: "folder")
+                        }
+                        Button {
+                            terminalService.copyDirectoryPath(dir)
+                        } label: {
+                            Label("Copy Working Directory Path", systemImage: "link")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Color.white.opacity(0.75))
+                        .frame(width: 24, height: 22)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 24, height: 22)
+                .help("Terminal Tools & Actions")
+
                 if !terminalService.prefs.isDockedUnderNotch {
                     Button {
                         onSnapToNotch()
@@ -358,7 +675,6 @@ private struct TerminalPanelRootView: View {
                     .help("Dock Under Notch")
                 }
 
-                // Always on Top (incl. Full-Screen) toggle
                 Button {
                     terminalService.updatePreferences { $0.alwaysOnTopFullScreen.toggle() }
                     onBehaviorChanged()
@@ -373,7 +689,6 @@ private struct TerminalPanelRootView: View {
                 .buttonStyle(.plain)
                 .help(terminalService.prefs.alwaysOnTopFullScreen ? "Always on Top (Even Full-Screen): ON" : "Always on Top: OFF")
 
-                // All Desktops vs Single Screen Only toggle
                 Button {
                     terminalService.updatePreferences { $0.singleScreenOnly.toggle() }
                     onBehaviorChanged()
@@ -388,7 +703,6 @@ private struct TerminalPanelRootView: View {
                 .buttonStyle(.plain)
                 .help(terminalService.prefs.singleScreenOnly ? "Single Screen / Space Only" : "Show on All Desktops & Screens")
 
-                // Options Popover (Theme, Font, nvim App Font, Size, Opacity)
                 Button {
                     showOptions.toggle()
                 } label: {
@@ -408,7 +722,6 @@ private struct TerminalPanelRootView: View {
                     )
                 }
 
-                // Hide Panel (keeps all terminal sessions alive!)
                 Button {
                     onHide()
                 } label: {
@@ -428,62 +741,117 @@ private struct TerminalPanelRootView: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 2)
-                .onChanged { _ in
-                    onDragChanged()
-                }
-                .onEnded { _ in
-                    onDragEnded()
-                }
+                .onChanged { _ in onDragChanged() }
+                .onEnded { _ in onDragEnded() }
         )
     }
 
-    private func terminalTabPill(_ tab: TerminalTabSession) -> some View {
-        let active = terminalService.activeTabID == tab.id
-        let bg: Color = active ? Color.white.opacity(0.14) : Color.white.opacity(0.04)
-        let fg: Color = active ? .white : Color.white.opacity(0.6)
-        let dotColor: Color = tab.isRunning ? (tab.isTUIAppActive ? .cyan : .green) : .red
+    // MARK: - Quick Command Snippets Bar
 
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 5.5, height: 5.5)
-
-            Button {
-                terminalService.activeTabID = tab.id
-            } label: {
-                Text(tab.title)
-                    .font(.system(size: 10.5, weight: active ? .bold : .medium, design: .monospaced))
-                    .foregroundColor(fg)
-                    .lineLimit(1)
-                    .frame(maxWidth: 130, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                terminalService.closeTab(tab.id)
-                if terminalService.tabs.isEmpty {
-                    onHide()
+    private var quickSnippetsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(terminalService.prefs.snippets) { snippet in
+                    Button {
+                        terminalService.activeFocusedPane?.sendCommand(snippet.command, execute: true)
+                        onFocusActivePane()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: snippet.icon)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.cyan)
+                            Text(snippet.title)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundColor(Color.white.opacity(0.85))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Run: \(snippet.command) (Right-click to remove)")
+                    .contextMenu {
+                        Button("Run Command") {
+                            terminalService.activeFocusedPane?.sendCommand(snippet.command, execute: true)
+                            onFocusActivePane()
+                        }
+                        Button("Paste Without Running") {
+                            terminalService.activeFocusedPane?.sendCommand(snippet.command, execute: false)
+                            onFocusActivePane()
+                        }
+                        Divider()
+                        Button("Delete Snippet", role: .destructive) {
+                            terminalService.removeSnippet(snippet.id)
+                        }
+                    }
                 }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(Color.white.opacity(0.45))
-                    .frame(width: 14, height: 14)
+
+                Button {
+                    showAddSnippetPopover.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("Snippet")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(Color.cyan.opacity(0.15)))
+                    .foregroundColor(.cyan)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showAddSnippetPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Add Command Snippet")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(.white)
+                        TextField("Label (e.g. docker ps)", text: $newSnippetTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                        TextField("Command (e.g. docker ps -a)", text: $newSnippetCommand)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                        HStack {
+                            Button("Reset Defaults") {
+                                terminalService.resetDefaultSnippets()
+                                showAddSnippetPopover = false
+                            }
+                            .font(.system(size: 10))
+                            Spacer()
+                            Button("Add") {
+                                terminalService.addSnippet(title: newSnippetTitle, command: newSnippetCommand)
+                                newSnippetTitle = ""
+                                newSnippetCommand = ""
+                                showAddSnippetPopover = false
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(newSnippetTitle.isEmpty || newSnippetCommand.isEmpty)
+                        }
+                    }
+                    .padding(12)
+                    .frame(width: 250)
+                    .preferredColorScheme(.dark)
+                }
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(bg))
+        .background(Color.black.opacity(0.14))
     }
+
+    // MARK: - Split-Aware Terminal Content Area
 
     @ViewBuilder
     private var terminalContentArea: some View {
         if let active = terminalService.activeTab {
-            SwiftTermHostView(session: active)
-                .id(active.id)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+            TerminalSplitContainerView(
+                tab: active,
+                padding: CGFloat(terminalService.prefs.padding),
+                onFocusActivePane: onFocusActivePane
+            )
+            .id(active.id)
         } else {
             VStack(spacing: 8) {
                 Text("No terminal session open")
@@ -491,6 +859,7 @@ private struct TerminalPanelRootView: View {
                     .foregroundColor(Color.white.opacity(0.5))
                 Button("New Terminal") {
                     _ = terminalService.createNewTab()
+                    onFocusActivePane()
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, 12)
@@ -510,17 +879,363 @@ private struct TerminalPanelRootView: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 1)
-                    .onChanged { _ in
-                        onResizeChanged()
-                    }
-                    .onEnded { _ in
-                        onResizeEnded()
-                    }
+                    .onChanged { _ in onResizeChanged() }
+                    .onEnded { _ in onResizeEnded() }
             )
     }
 }
 
-// MARK: - Terminal Appearance, Font, & Placement Options Popover
+// MARK: - Tab Pill View with Context Menu
+
+private struct TerminalTabPillView: View {
+    @ObservedObject var tab: TerminalTabSession
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+    let onRename: () -> Void
+    let onDuplicate: () -> Void
+    let onSplitRight: () -> Void
+    let onSplitDown: () -> Void
+    let onCloseSplit: () -> Void
+    let onClear: () -> Void
+    let onRestart: () -> Void
+    let onCloseOthers: () -> Void
+
+    var body: some View {
+        let bg: Color = isActive ? Color.white.opacity(0.15) : Color.white.opacity(0.04)
+        let fg: Color = isActive ? .white : Color.white.opacity(0.62)
+        let dotColor: Color = tab.isRunning ? (tab.isTUIAppActive ? .cyan : .green) : .red
+
+        HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 5.5, height: 5.5)
+
+            Button {
+                onSelect()
+            } label: {
+                HStack(spacing: 4) {
+                    Text(tab.displayTitle)
+                        .font(.system(size: 10.5, weight: isActive ? .bold : .medium, design: .monospaced))
+                        .foregroundColor(fg)
+                        .lineLimit(1)
+                        .frame(maxWidth: 135, alignment: .leading)
+
+                    if tab.splitPane != nil {
+                        Image(systemName: tab.splitAxis == .horizontal ? "rectangle.split.2x1.fill" : "rectangle.split.1x2.fill")
+                            .font(.system(size: 8.5))
+                            .foregroundColor(.cyan.opacity(0.85))
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onClose()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundColor(Color.white.opacity(0.45))
+                    .frame(width: 14, height: 14)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(bg))
+        .overlay(
+            Capsule()
+                .stroke(isActive ? Color.cyan.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
+        .contextMenu {
+            Button("Rename Tab…") { onRename() }
+            Button("Duplicate Tab") { onDuplicate() }
+            Divider()
+            Button("Split Right (⌘D)") { onSplitRight() }
+            Button("Split Down (⌘⇧D)") { onSplitDown() }
+            if tab.splitPane != nil {
+                Button("Close Split Pane") { onCloseSplit() }
+            }
+            Divider()
+            Button("Clear Buffer (⌘K)") { onClear() }
+            Button("Restart Shell") { onRestart() }
+            Divider()
+            Button("Close Other Tabs") { onCloseOthers() }
+            Button("Close Tab (⌘W)", role: .destructive) { onClose() }
+        }
+    }
+}
+
+// MARK: - Split Pane Container View
+
+private struct TerminalSplitContainerView: View {
+    @ObservedObject var tab: TerminalTabSession
+    let padding: CGFloat
+    let onFocusActivePane: () -> Void
+
+    var body: some View {
+        if let split = tab.splitPane {
+            if tab.splitAxis == .horizontal {
+                HStack(spacing: 0) {
+                    paneWrapper(session: tab, isSplitChild: false, isFocused: !tab.isSplitPaneFocused)
+                    Divider().overlay(Color.white.opacity(0.14))
+                    paneWrapper(session: split, isSplitChild: true, isFocused: tab.isSplitPaneFocused)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    paneWrapper(session: tab, isSplitChild: false, isFocused: !tab.isSplitPaneFocused)
+                    Divider().overlay(Color.white.opacity(0.14))
+                    paneWrapper(session: split, isSplitChild: true, isFocused: tab.isSplitPaneFocused)
+                }
+            }
+        } else {
+            paneWrapper(session: tab, isSplitChild: false, isFocused: true)
+        }
+    }
+
+    private func paneWrapper(session: TerminalTabSession, isSplitChild: Bool, isFocused: Bool) -> some View {
+        let hasSplit = tab.splitPane != nil
+        return ZStack(alignment: .topTrailing) {
+            SwiftTermHostView(session: session, isFocused: isFocused)
+                .padding(.horizontal, padding)
+                .padding(.vertical, max(4, padding - 2))
+                .contentShape(Rectangle())
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        if tab.isSplitPaneFocused != isSplitChild {
+                            tab.isSplitPaneFocused = isSplitChild
+                            onFocusActivePane()
+                        }
+                    }
+                )
+
+            if hasSplit {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(isFocused ? Color.cyan.opacity(0.35) : Color.clear, lineWidth: 1)
+                    .padding(2)
+                    .allowsHitTesting(false)
+            }
+
+            if isSplitChild {
+                Button {
+                    tab.closeSplit()
+                    onFocusActivePane()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color.white.opacity(0.45))
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+                .help("Close Split Pane")
+            }
+
+            if !session.isRunning {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        Text("Shell exited")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.white)
+                        Button("Restart Shell") {
+                            session.restartShell()
+                            onFocusActivePane()
+                        }
+                        .font(.system(size: 10.5, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.cyan.opacity(0.25)))
+                        .foregroundColor(.cyan)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(Color.black.opacity(0.75)))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.15), lineWidth: 1))
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Bottom Live Status & Tools Bar
+
+private struct TerminalStatusBarView: View {
+    @ObservedObject var tab: TerminalTabSession
+    @ObservedObject var pane: TerminalTabSession
+    @ObservedObject var terminalService: TerminalService
+    let onFocusActivePane: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            // Current Working Directory Menu
+            Menu {
+                Button {
+                    terminalService.openDirectoryInFinder(pane.currentDirectory)
+                } label: {
+                    Label("Open in Finder", systemImage: "folder")
+                }
+                Button {
+                    terminalService.copyDirectoryPath(pane.currentDirectory)
+                } label: {
+                    Label("Copy Path (\(pane.currentDirectory))", systemImage: "doc.on.doc")
+                }
+                Divider()
+                Button {
+                    pane.sendCommand("cd ~", execute: true)
+                    onFocusActivePane()
+                } label: {
+                    Label("cd ~ (Home)", systemImage: "house")
+                }
+                Divider()
+                Button {
+                    terminalService.openDirectoryInEditor(pane.currentDirectory, appName: "Visual Studio Code")
+                } label: {
+                    Label("Open in VS Code", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+                Button {
+                    terminalService.openDirectoryInEditor(pane.currentDirectory, appName: "Cursor")
+                } label: {
+                    Label("Open in Cursor", systemImage: "cursorarrow.rays")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.cyan.opacity(0.85))
+                    Text(pane.shortDirectory)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.75))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 210, alignment: .leading)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Working Directory: \(pane.currentDirectory)")
+
+            // Git Branch Badge
+            if let branch = pane.gitBranch, !branch.isEmpty {
+                Button {
+                    pane.sendCommand("git status -sb", execute: true)
+                    onFocusActivePane()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("\(branch)\(pane.gitDirty ? "*" : "")")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill((pane.gitDirty ? Color.orange : Color.green).opacity(0.16)))
+                    .foregroundColor(pane.gitDirty ? .orange : .green)
+                }
+                .buttonStyle(.plain)
+                .help(pane.gitDirty ? "Git branch '\(branch)' (uncommitted changes) — click for git status" : "Git branch '\(branch)' (clean) — click for git status")
+            }
+
+            if pane.isTUIAppActive {
+                Text("TUI")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.cyan.opacity(0.20)))
+                    .foregroundColor(.cyan)
+            }
+
+            Spacer()
+
+            // Quick Signal & Buffer Buttons
+            HStack(spacing: 6) {
+                Button {
+                    pane.sendControlByte(0x03)
+                    onFocusActivePane()
+                } label: {
+                    Text("⌃C")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                        .foregroundColor(Color.white.opacity(0.7))
+                }
+                .buttonStyle(.plain)
+                .help("Send Interrupt (Ctrl+C)")
+
+                Button {
+                    pane.clearBuffer()
+                    onFocusActivePane()
+                } label: {
+                    Text("Clear")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                        .foregroundColor(Color.white.opacity(0.7))
+                }
+                .buttonStyle(.plain)
+                .help("Clear Buffer (⌘K)")
+
+                // Font Zoom Mini Control
+                HStack(spacing: 3) {
+                    Button {
+                        terminalService.adjustFontSize(delta: -1)
+                    } label: {
+                        Text("−")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color.white.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        terminalService.adjustFontSize(delta: 0)
+                    } label: {
+                        Text("\(Int(terminalService.prefs.fontSize))pt")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color.white.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Reset font size (⌘0)")
+
+                    Button {
+                        terminalService.adjustFontSize(delta: 1)
+                    } label: {
+                        Text("+")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color.white.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.white.opacity(0.06)))
+
+                Text("\(pane.cols)×\(pane.rows)")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.4))
+                    .padding(.trailing, 14) // Leave space for resize corner grip
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.22))
+    }
+}
+
+// MARK: - Terminal Options Popover (Organized Sections)
+
+private enum TerminalOptionTab: String, CaseIterable, Identifiable {
+    case theme = "Theme"
+    case fontCursor = "Font & Cursor"
+    case shellTools = "Shell & UI"
+    case window = "Window"
+
+    var id: String { rawValue }
+}
 
 private struct TerminalOptionsPopover: View {
     @ObservedObject var terminalService: TerminalService
@@ -528,72 +1243,96 @@ private struct TerminalOptionsPopover: View {
     let onSizePreset: (Double, Double) -> Void
     let onSnapToNotch: () -> Void
 
+    @State private var selectedTab: TerminalOptionTab = .theme
+
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 11) {
-                Text("Terminal Options")
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Terminal Settings")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundColor(.white)
+                Spacer()
+                Text("⌘T Tab · ⌘D Split · ⌘K Clear")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.45))
+            }
 
-                // Color Palette Swatches
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Color Palette")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(Color.white.opacity(0.6))
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 6)], spacing: 6) {
-                        ForEach(TerminalTheme.allThemes) { theme in
-                            themeButton(theme)
-                        }
-                    }
+            Picker("", selection: $selectedTab) {
+                ForEach(TerminalOptionTab.allCases) { t in
+                    Text(t.rawValue).tag(t)
                 }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
-                Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(Color.white.opacity(0.08))
 
-                // Cursor Style, Blink & Color
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 8) {
-                        Text("Cursor")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Color.white.opacity(0.7))
-                            .frame(width: 68, alignment: .leading)
-
-                        HStack(spacing: 4) {
-                            cursorShapeBtn("Block", shape: "block", glyph: "█")
-                            cursorShapeBtn("Line", shape: "underline", glyph: "▁")
-                            cursorShapeBtn("Bar", shape: "bar", glyph: "▏")
-                        }
-
-                        Spacer()
-
-                        Toggle("Blink", isOn: Binding(
-                            get: { terminalService.prefs.cursorBlink },
-                            set: { v in terminalService.updatePreferences { $0.cursorBlink = v } }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 10.5, weight: .medium))
-                    }
-
-                    HStack(spacing: 8) {
-                        Text("Cursor Color")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(Color.white.opacity(0.6))
-                            .frame(width: 68, alignment: .leading)
-
-                        HStack(spacing: 6) {
-                            cursorColorSwatch("theme", label: "Auto", color: Color(nsColor: terminalService.currentTheme.cursor))
-                            cursorColorSwatch("#FFFFFF", label: "White", color: .white)
-                            cursorColorSwatch("#38BDF8", label: "Cyan", color: Color(red: 0.22, green: 0.74, blue: 0.97))
-                            cursorColorSwatch("#4ADE80", label: "Green", color: Color(red: 0.29, green: 0.87, blue: 0.50))
-                            cursorColorSwatch("#FBBF24", label: "Amber", color: Color(red: 0.98, green: 0.75, blue: 0.14))
-                            cursorColorSwatch("#FF79C6", label: "Pink", color: Color(red: 1.0, green: 0.47, blue: 0.78))
-                        }
-                        Spacer()
-                    }
+            Group {
+                switch selectedTab {
+                case .theme:
+                    themeSection
+                case .fontCursor:
+                    fontAndCursorSection
+                case .shellTools:
+                    shellAndToolsSection
+                case .window:
+                    windowSection
                 }
+            }
+        }
+        .padding(14)
+        .frame(width: 345)
+        .preferredColorScheme(.dark)
+    }
 
-                Divider().overlay(Color.white.opacity(0.08))
+    // MARK: - 1. Theme & Opacity Section
 
-            // Primary Font & Size
+    private var themeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 6)], spacing: 6) {
+                ForEach(TerminalTheme.allThemes) { theme in
+                    themeButton(theme)
+                }
+            }
+
+            Divider().overlay(Color.white.opacity(0.08))
+
+            HStack(spacing: 8) {
+                Text("Opacity")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.7))
+                    .frame(width: 68, alignment: .leading)
+                Slider(value: Binding(
+                    get: { terminalService.prefs.opacity },
+                    set: { v in terminalService.updatePreferences { $0.opacity = v } }
+                ), in: 0.55...1.0)
+                .tint(.cyan)
+                Text("\(Int(round(terminalService.prefs.opacity * 100)))%")
+                    .font(.system(size: 10, design: .monospaced))
+                    .frame(width: 34, alignment: .trailing)
+            }
+
+            HStack(spacing: 8) {
+                Text("Padding")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.7))
+                    .frame(width: 68, alignment: .leading)
+                Slider(value: Binding(
+                    get: { terminalService.prefs.padding },
+                    set: { v in terminalService.updatePreferences { $0.padding = v } }
+                ), in: 4...18, step: 2)
+                .tint(.cyan)
+                Text("\(Int(terminalService.prefs.padding))pt")
+                    .font(.system(size: 10, design: .monospaced))
+                    .frame(width: 34, alignment: .trailing)
+            }
+        }
+    }
+
+    // MARK: - 2. Font & Cursor Section
+
+    private var fontAndCursorSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("Font")
                     .font(.system(size: 11, weight: .semibold))
@@ -613,12 +1352,11 @@ private struct TerminalOptionsPopover: View {
 
                 Stepper("\(Int(terminalService.prefs.fontSize))pt", value: Binding(
                     get: { terminalService.prefs.fontSize },
-                    set: { v in terminalService.updatePreferences { $0.fontSize = max(10, min(22, v)) } }
-                ), in: 10...22, step: 1)
+                    set: { v in terminalService.updatePreferences { $0.fontSize = max(10, min(24, v)) } }
+                ), in: 10...24, step: 1)
                 .font(.system(size: 10.5, design: .monospaced))
             }
 
-            // App-Specific Font (e.g. nvim / vim / htop)
             HStack(spacing: 8) {
                 Text("nvim Font")
                     .font(.system(size: 11, weight: .semibold))
@@ -638,7 +1376,6 @@ private struct TerminalOptionsPopover: View {
                 .frame(maxWidth: .infinity)
             }
 
-            // Nerd Font Icon Fallback
             HStack(spacing: 8) {
                 Text("Icon Font")
                     .font(.system(size: 11, weight: .semibold))
@@ -657,117 +1394,205 @@ private struct TerminalOptionsPopover: View {
                 .frame(maxWidth: .infinity)
             }
 
-            // Glass Opacity
             HStack(spacing: 8) {
-                Text("Opacity")
+                Text("Line Space")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(Color.white.opacity(0.7))
                     .frame(width: 68, alignment: .leading)
                 Slider(value: Binding(
-                    get: { terminalService.prefs.opacity },
-                    set: { v in terminalService.updatePreferences { $0.opacity = v } }
-                ), in: 0.60...1.0)
+                    get: { terminalService.prefs.lineSpacing },
+                    set: { v in terminalService.updatePreferences { $0.lineSpacing = v } }
+                ), in: 1.0...1.4, step: 0.05)
                 .tint(.cyan)
-                Text("\(Int(round(terminalService.prefs.opacity * 100)))%")
+                Text(String(format: "%.2fx", terminalService.prefs.lineSpacing))
                     .font(.system(size: 10, design: .monospaced))
                     .frame(width: 34, alignment: .trailing)
             }
 
-            // Size Presets
-            HStack(spacing: 6) {
-                Text("Size")
+            Divider().overlay(Color.white.opacity(0.08))
+
+            HStack(spacing: 8) {
+                Text("Cursor")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(Color.white.opacity(0.7))
                     .frame(width: 68, alignment: .leading)
-                presetSizeBtn("Compact", 540, 260)
-                presetSizeBtn("Default", 700, 360)
-                presetSizeBtn("Wide", 880, 420)
-                presetSizeBtn("Tall", 760, 520)
+
+                HStack(spacing: 4) {
+                    cursorShapeBtn("Block", shape: "block", glyph: "█")
+                    cursorShapeBtn("Line", shape: "underline", glyph: "▁")
+                    cursorShapeBtn("Bar", shape: "bar", glyph: "▏")
+                }
+
+                Spacer()
+
+                Toggle("Blink", isOn: Binding(
+                    get: { terminalService.prefs.cursorBlink },
+                    set: { v in terminalService.updatePreferences { $0.cursorBlink = v } }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.system(size: 10.5, weight: .medium))
+            }
+
+            HStack(spacing: 8) {
+                Text("Color")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.7))
+                    .frame(width: 68, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    cursorColorSwatch("theme", label: "Auto", color: Color(nsColor: terminalService.currentTheme.cursor))
+                    cursorColorSwatch("#FFFFFF", label: "White", color: .white)
+                    cursorColorSwatch("#38BDF8", label: "Cyan", color: Color(red: 0.22, green: 0.74, blue: 0.97))
+                    cursorColorSwatch("#4ADE80", label: "Green", color: Color(red: 0.29, green: 0.87, blue: 0.50))
+                    cursorColorSwatch("#FBBF24", label: "Amber", color: Color(red: 0.98, green: 0.75, blue: 0.14))
+                    cursorColorSwatch("#FF79C6", label: "Pink", color: Color(red: 1.0, green: 0.47, blue: 0.78))
+                }
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: - 3. Shell & Tools Section
+
+    private var shellAndToolsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Shell")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.7))
+                    .frame(width: 68, alignment: .leading)
+
+                Picker("", selection: Binding(
+                    get: { terminalService.prefs.shellPath },
+                    set: { v in terminalService.updatePreferences { $0.shellPath = v } }
+                )) {
+                    Text("Default ($SHELL)").tag("auto")
+                    Text("zsh (/bin/zsh)").tag("/bin/zsh")
+                    Text("bash (/bin/bash)").tag("/bin/bash")
+                    if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/fish") {
+                        Text("fish (/opt/homebrew/bin/fish)").tag("/opt/homebrew/bin/fish")
+                    }
+                    if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/nu") {
+                        Text("nushell (/opt/homebrew/bin/nu)").tag("/opt/homebrew/bin/nu")
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+            }
+
+            HStack(spacing: 8) {
+                Text("On Start")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.7))
+                    .frame(width: 68, alignment: .leading)
+
+                TextField("Optional startup command (e.g. fastfetch)", text: Binding(
+                    get: { terminalService.prefs.startupCommand },
+                    set: { v in terminalService.updatePreferences { $0.startupCommand = v } }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11, design: .monospaced))
+            }
+
+            HStack(spacing: 8) {
+                Text("Bell")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.7))
+                    .frame(width: 68, alignment: .leading)
+                Picker("", selection: Binding(
+                    get: { terminalService.prefs.bellStyle },
+                    set: { v in terminalService.updatePreferences { $0.bellStyle = v } }
+                )) {
+                    Text("Off").tag("none")
+                    Text("Visual").tag("visual")
+                    Text("Sound").tag("sound")
+                    Text("Both").tag("soundAndVisual")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
 
             Divider().overlay(Color.white.opacity(0.08))
 
-                // Line Spacing
-                HStack(spacing: 8) {
-                    Text("Line Space")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color.white.opacity(0.7))
-                        .frame(width: 68, alignment: .leading)
-                    Slider(value: Binding(
-                        get: { terminalService.prefs.lineSpacing },
-                        set: { v in terminalService.updatePreferences { $0.lineSpacing = v } }
-                    ), in: 1.0...1.4, step: 0.05)
-                    .tint(.cyan)
-                    Text(String(format: "%.2fx", terminalService.prefs.lineSpacing))
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(width: 34, alignment: .trailing)
-                }
+            Toggle("Show Bottom Status & Path Bar", isOn: Binding(
+                get: { terminalService.prefs.showStatusBar },
+                set: { v in terminalService.updatePreferences { $0.showStatusBar = v } }
+            ))
+            .font(.system(size: 11, weight: .medium))
 
-                // Bell Style
-                HStack(spacing: 8) {
-                    Text("Bell")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color.white.opacity(0.7))
-                        .frame(width: 68, alignment: .leading)
-                    Picker("", selection: Binding(
-                        get: { terminalService.prefs.bellStyle },
-                        set: { v in terminalService.updatePreferences { $0.bellStyle = v } }
-                    )) {
-                        Text("Off").tag("none")
-                        Text("Visual").tag("visual")
-                        Text("Sound").tag("sound")
-                        Text("Both").tag("soundAndVisual")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
+            Toggle("Show Quick Command Snippets Bar", isOn: Binding(
+                get: { terminalService.prefs.showSnippetsBar },
+                set: { v in terminalService.updatePreferences { $0.showSnippetsBar = v } }
+            ))
+            .font(.system(size: 11, weight: .medium))
 
-                // Window Placement & Full-Screen Behavior
-                Toggle("Option (⌥) as Meta Key", isOn: Binding(
-                    get: { terminalService.prefs.optionAsMeta },
-                    set: { v in terminalService.updatePreferences { $0.optionAsMeta = v } }
-                ))
-                .font(.system(size: 11, weight: .medium))
+            Toggle("Copy Text Automatically on Select", isOn: Binding(
+                get: { terminalService.prefs.copyOnSelect },
+                set: { v in terminalService.updatePreferences { $0.copyOnSelect = v } }
+            ))
+            .font(.system(size: 11, weight: .medium))
 
-                Toggle("Mouse Reporting (nvim / tmux)", isOn: Binding(
-                    get: { terminalService.prefs.allowMouseReporting },
-                    set: { v in terminalService.updatePreferences { $0.allowMouseReporting = v } }
-                ))
-                .font(.system(size: 11, weight: .medium))
+            Toggle("Option (⌥) as Meta Key", isOn: Binding(
+                get: { terminalService.prefs.optionAsMeta },
+                set: { v in terminalService.updatePreferences { $0.optionAsMeta = v } }
+            ))
+            .font(.system(size: 11, weight: .medium))
 
-                Toggle("Always on Top (Even Full-Screen)", isOn: Binding(
-                    get: { terminalService.prefs.alwaysOnTopFullScreen },
-                    set: { v in
-                        terminalService.updatePreferences { $0.alwaysOnTopFullScreen = v }
-                        onBehaviorChanged()
-                    }
-                ))
-                .font(.system(size: 11, weight: .medium))
-
-                Toggle("Single Screen / Space Only", isOn: Binding(
-                    get: { terminalService.prefs.singleScreenOnly },
-                    set: { v in
-                        terminalService.updatePreferences { $0.singleScreenOnly = v }
-                        onBehaviorChanged()
-                    }
-                ))
-                .font(.system(size: 11, weight: .medium))
-
-                if !terminalService.prefs.isDockedUnderNotch {
-                    Button("Snap Back Under Notch") {
-                        onSnapToNotch()
-                    }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.cyan)
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(14)
+            Toggle("Mouse Reporting (nvim / tmux / htop)", isOn: Binding(
+                get: { terminalService.prefs.allowMouseReporting },
+                set: { v in terminalService.updatePreferences { $0.allowMouseReporting = v } }
+            ))
+            .font(.system(size: 11, weight: .medium))
         }
-        .frame(width: 330)
-        .frame(maxHeight: 500)
-        .preferredColorScheme(.dark)
     }
+
+    // MARK: - 4. Window & Placement Section
+
+    private var windowSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("Size")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.7))
+                    .frame(width: 54, alignment: .leading)
+                presetSizeBtn("Compact", 560, 280)
+                presetSizeBtn("Default", 720, 380)
+                presetSizeBtn("Wide", 920, 440)
+                presetSizeBtn("Large", 1080, 580)
+            }
+
+            Divider().overlay(Color.white.opacity(0.08))
+
+            Toggle("Always on Top (Even Over Full-Screen Apps)", isOn: Binding(
+                get: { terminalService.prefs.alwaysOnTopFullScreen },
+                set: { v in
+                    terminalService.updatePreferences { $0.alwaysOnTopFullScreen = v }
+                    onBehaviorChanged()
+                }
+            ))
+            .font(.system(size: 11, weight: .medium))
+
+            Toggle("Single Screen / Space Only", isOn: Binding(
+                get: { terminalService.prefs.singleScreenOnly },
+                set: { v in
+                    terminalService.updatePreferences { $0.singleScreenOnly = v }
+                    onBehaviorChanged()
+                }
+            ))
+            .font(.system(size: 11, weight: .medium))
+
+            if !terminalService.prefs.isDockedUnderNotch {
+                Button("Snap Back Under Notch") {
+                    onSnapToNotch()
+                }
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.cyan)
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - Helper Subviews
 
     private func cursorShapeBtn(_ title: String, shape: String, glyph: String) -> some View {
         let selected = terminalService.prefs.cursorShape == shape
