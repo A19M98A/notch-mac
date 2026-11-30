@@ -11,6 +11,7 @@ enum NotchTab: String, CaseIterable, Identifiable, Codable {
     case timer = "Timer"
     case clipboard = "Clips"
     case notifications = "Alerts"
+    case monitor = "Monitor"
 
     var id: String { rawValue }
 
@@ -24,6 +25,7 @@ enum NotchTab: String, CaseIterable, Identifiable, Codable {
         case .timer: return "timer"
         case .clipboard: return "doc.on.clipboard"
         case .notifications: return "bell.badge.fill"
+        case .monitor: return "gauge.with.dots.needle.67percent"
         }
     }
 
@@ -37,6 +39,7 @@ enum NotchTab: String, CaseIterable, Identifiable, Codable {
         case .timer: return "Quick timer & Pomodoro countdown"
         case .clipboard: return "Persistent clipboard history (last 100)"
         case .notifications: return "Recent macOS notifications & quick reply"
+        case .monitor: return "System CPU, GPU, RAM, FPS & Top-Right HUD popup"
         }
     }
 }
@@ -124,6 +127,7 @@ final class AppState: ObservableObject {
     let clipboardService = ClipboardService()
     let updateService = UpdateService()
     let terminalService = TerminalService()
+    let systemMonitor = SystemMonitorService()
 
     private var cancellables = Set<AnyCancellable>()
     private var hudDismissWorkItem: DispatchWorkItem?
@@ -225,7 +229,11 @@ final class AppState: ObservableObject {
         guard let data = try? Data(contentsOf: settingsURL) else { return }
         if let decoded = try? JSONDecoder().decode(NotchPreferences.self, from: data) {
             prefs = decoded
-            let parsed = Set(decoded.enabledTabs.compactMap { NotchTab(rawValue: $0) })
+            var parsed = Set(decoded.enabledTabs.compactMap { NotchTab(rawValue: $0) })
+            // Automatically enable newly added tabs (like Monitor) if upgrading from an older settings.json
+            if !decoded.enabledTabs.contains(NotchTab.monitor.rawValue) {
+                parsed.insert(.monitor)
+            }
             if !parsed.isEmpty {
                 enabledTabs = parsed
                 if !enabledTabs.contains(selectedTab), let first = visibleTabs.first {

@@ -69,6 +69,7 @@ final class NotchWindowController: NSWindowController {
             .environmentObject(appState.timerService)
             .environmentObject(appState.clipboardService)
             .environmentObject(appState.terminalService)
+            .environmentObject(appState.systemMonitor)
 
         let hostingView = NSHostingView(rootView: rootView)
         hostingView.frame = NSRect(x: 0, y: 0, width: Self.windowWidth, height: Self.windowHeight)

@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState = AppState()
         notchController = NotchWindowController(appState: appState)
         notchController.showWindow(nil)
+        SystemHUDWindowController.syncWithPreferences(appState: appState)
 
         setupMainMenu()
         setupMenuBar()
@@ -71,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Toggle NotchPulse (⌥Space)", action: #selector(toggleNotch), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Toggle Terminal Panel (⌥T)", action: #selector(toggleTerminal), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Toggle Top-Right System HUD", action: #selector(toggleSystemHUD), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Pin / Unpin Notch", action: #selector(togglePin), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "PairPlay Audio Studio…", action: #selector(openPairPlayStudio), keyEquivalent: ""))
@@ -88,6 +90,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleTerminal() {
         TerminalWindowController.toggle(appState: appState)
+    }
+
+    @objc private func toggleSystemHUD() {
+        SystemHUDWindowController.toggle(appState: appState)
     }
 
     @objc private func togglePin() {
@@ -137,9 +143,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             appState.toggleFromHotkey()
         case .toggleTerminal:
             TerminalWindowController.toggle(appState: appState)
+        case .toggleSystemHUD:
+            SystemHUDWindowController.toggle(appState: appState)
         case .togglePin:
             appState.togglePin()
-        case .tabMedia, .tabMixer, .tabOutput, .tabMic, .tabVPN, .tabTimer, .tabClipboard, .tabNotifications:
+        case .tabMedia, .tabMixer, .tabOutput, .tabMic, .tabVPN, .tabTimer, .tabClipboard, .tabNotifications, .tabMonitor:
             if let tab = action.notchTab {
                 if appState.displayState == .expanded && appState.selectedTab == tab {
                     appState.toggleFromHotkey()

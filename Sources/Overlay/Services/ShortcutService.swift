@@ -7,6 +7,7 @@ import Combine
 enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
     case toggleNotch
     case toggleTerminal
+    case toggleSystemHUD
     case togglePin
     case tabMedia
     case tabMixer
@@ -16,6 +17,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
     case tabTimer
     case tabClipboard
     case tabNotifications
+    case tabMonitor
     case openPairPlay
     case openVPNConfigs
     case openSettings
@@ -30,6 +32,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .toggleNotch: return "Toggle Notch Panel"
         case .toggleTerminal: return "Toggle Terminal Panel"
+        case .toggleSystemHUD: return "Toggle Top-Right System HUD"
         case .togglePin: return "Pin / Unpin Notch"
         case .tabMedia: return "Media Tab"
         case .tabMixer: return "Mixer Tab"
@@ -39,6 +42,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .tabTimer: return "Timer Tab"
         case .tabClipboard: return "Clips & Files Tab"
         case .tabNotifications: return "Alerts Tab"
+        case .tabMonitor: return "System Monitor Tab"
         case .openPairPlay: return "PairPlay Audio Studio"
         case .openVPNConfigs: return "VPN Configurations"
         case .openSettings: return "NotchPulse Settings"
@@ -47,9 +51,9 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
 
     var category: String {
         switch self {
-        case .toggleNotch, .toggleTerminal, .togglePin:
+        case .toggleNotch, .toggleTerminal, .toggleSystemHUD, .togglePin:
             return "Main Controls"
-        case .tabMedia, .tabMixer, .tabOutput, .tabMic, .tabVPN, .tabTimer, .tabClipboard, .tabNotifications:
+        case .tabMedia, .tabMixer, .tabOutput, .tabMic, .tabVPN, .tabTimer, .tabClipboard, .tabNotifications, .tabMonitor:
             return "Notch Tabs"
         case .openPairPlay, .openVPNConfigs, .openSettings:
             return "Windows"
@@ -60,6 +64,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .toggleNotch: return "menubar.rectangle"
         case .toggleTerminal: return "terminal.fill"
+        case .toggleSystemHUD: return "pip.fill"
         case .togglePin: return "pin.fill"
         case .tabMedia: return NotchTab.media.sfSymbol
         case .tabMixer: return NotchTab.mixer.sfSymbol
@@ -69,6 +74,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .tabTimer: return NotchTab.timer.sfSymbol
         case .tabClipboard: return NotchTab.clipboard.sfSymbol
         case .tabNotifications: return NotchTab.notifications.sfSymbol
+        case .tabMonitor: return NotchTab.monitor.sfSymbol
         case .openPairPlay: return "waveform.badge.plus"
         case .openVPNConfigs: return "network.badge.shield.half.filled"
         case .openSettings: return "gearshape.fill"
@@ -85,6 +91,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .tabTimer: return .timer
         case .tabClipboard: return .clipboard
         case .tabNotifications: return .notifications
+        case .tabMonitor: return .monitor
         default: return nil
         }
     }

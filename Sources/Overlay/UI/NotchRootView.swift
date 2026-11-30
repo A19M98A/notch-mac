@@ -596,29 +596,33 @@ struct NotchRootView: View {
         VStack(spacing: 12) {
             // Header with Visible Tabs, Settings & Pin Control
             HStack(spacing: 3) {
-                ForEach(appState.visibleTabs) { tab in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            appState.selectedTab = tab
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 3) {
+                        ForEach(appState.visibleTabs) { tab in
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    appState.selectedTab = tab
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: tab.sfSymbol)
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(tab.rawValue)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(appState.selectedTab == tab ? Color.white.opacity(0.18) : Color.clear)
+                                )
+                                .foregroundStyle(appState.selectedTab == tab ? .white : .white.opacity(0.58))
+                            }
+                            .buttonStyle(.plain)
                         }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: tab.sfSymbol)
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(tab.rawValue)
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(appState.selectedTab == tab ? Color.white.opacity(0.18) : Color.clear)
-                        )
-                        .foregroundStyle(appState.selectedTab == tab ? .white : .white.opacity(0.58))
                     }
-                    .buttonStyle(.plain)
                 }
 
                 Spacer(minLength: 4)
@@ -691,6 +695,8 @@ struct NotchRootView: View {
                     ClipboardTabView()
                 case .notifications:
                     NotificationsTabView()
+                case .monitor:
+                    SystemMonitorTabView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
