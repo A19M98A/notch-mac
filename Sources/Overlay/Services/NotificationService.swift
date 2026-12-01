@@ -66,22 +66,46 @@ final class NotificationService: ObservableObject {
     private var dbWatcher: DispatchSourceFileSystemObject?
     private var watchedDBPath: String?
     private var alertSoundPlayer: AVAudioPlayer?
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     init() {
         checkDatabaseAccess()
         setupRealtimeWatchers()
+        installWorkspaceLifecycleObservers()
 
-        // Fast lightweight heartbeat (100ms): checks WAL mtime (~2µs stat) & keeps AXObserver attached
-        fastPollTimer = Timer.scheduledTimer(withTimeInterval: 0.10, repeats: true) { [weak self] _ in
+        // Lightweight health-check (2.5s): AXObserver (<2ms) + kqueue WAL watcher (0ms) handle real-time events;
+        // this slow fallback only verifies permissions & re-attaches if NotificationCenter restarted.
+        fastPollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             self?.heartbeatTick()
         }
+        fastPollTimer?.tolerance = 0.6
     }
 
     deinit {
         fastPollTimer?.invalidate()
         dismissWorkItem?.cancel()
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
         teardownAXObserver()
         teardownDBWatchers()
+    }
+
+    private func installWorkspaceLifecycleObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let launchObs = nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.bundleIdentifier == "com.apple.notificationcenterui" {
+                self?.ensureAXObserverAttached()
+            }
+        }
+        let termObs = nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.bundleIdentifier == "com.apple.notificationcenterui" {
+                self?.teardownAXObserver()
+            }
+        }
+        workspaceObservers = [launchObs, termObs]
     }
 
     // MARK: - Real-Time Watchers (0 ms AXObserver + 0 ms kqueue WAL Watcher)

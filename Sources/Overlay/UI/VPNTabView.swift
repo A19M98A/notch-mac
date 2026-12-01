@@ -70,37 +70,37 @@ struct VPNTabView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Button {
+                    NotchIconCircleButton(
+                        symbol: "arrow.clockwise",
+                        activeColor: .orange,
+                        isActive: vpnService.isRefreshingBypass,
+                        size: 23,
+                        iconSize: 10
+                    ) {
                         vpnService.refreshBypassAndIPs()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(vpnService.isRefreshingBypass ? .orange : .green)
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(Color.white.opacity(0.08)))
                     }
-                    .buttonStyle(.plain)
                     .disabled(vpnService.isRefreshingBypass)
                     .help("Refresh DNS & reload bypass IPs")
 
-                    Button {
+                    NotchIconCircleButton(
+                        symbol: "speedometer",
+                        activeColor: vpnService.isPinging ? .orange : .cyan,
+                        isActive: vpnService.isPinging,
+                        size: 23,
+                        iconSize: 10
+                    ) {
                         vpnService.pingAllServers()
-                    } label: {
-                        Image(systemName: "speedometer")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(vpnService.isPinging ? .orange : .cyan)
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(Color.white.opacity(0.08)))
                     }
-                    .buttonStyle(.plain)
                     .help("Ping all servers")
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(vpnService.liveStatus.connected ? Color.green.opacity(0.11) : Color.white.opacity(0.06))
+            .notchCard(
+                cornerRadius: 10,
+                tint: vpnService.liveStatus.connected ? .green : .white,
+                fillOpacity: vpnService.liveStatus.connected ? 0.11 : 0.055,
+                strokeOpacity: vpnService.liveStatus.connected ? 0.25 : 0.08
             )
 
             if let msg = vpnService.feedbackMessage {
@@ -112,25 +112,17 @@ struct VPNTabView: View {
 
             // Unified Config List (All Protocols + System VPNs)
             if vpnService.allServers.isEmpty {
-                VStack(spacing: 6) {
-                    Text("No VPN configurations yet")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.55))
-                    Button {
-                        appState.isPinned = false
-                        appState.setDisplayState(.idle)
-                        VPNConfigWindowController.show(vpnService: vpnService)
-                    } label: {
-                        Text("+ Add or Import Configs")
-                            .font(.system(size: 11, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.blue.opacity(0.28)))
-                            .foregroundStyle(.blue)
-                    }
-                    .buttonStyle(.plain)
+                NotchEmptyStateView(
+                    icon: "lock.shield",
+                    title: "No VPN configurations yet",
+                    subtitle: "Import VLESS, VMess, Trojan, SSH, OpenConnect, or Subscription links.",
+                    actionTitle: "+ Add or Import Configs",
+                    actionColor: .cyan
+                ) {
+                    appState.isPinned = false
+                    appState.setDisplayState(.idle)
+                    VPNConfigWindowController.show(vpnService: vpnService)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 5) {

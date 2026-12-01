@@ -71,18 +71,11 @@ struct ClipboardTabView: View {
     @ViewBuilder
     private var textClipsView: some View {
         if clipboardService.items.isEmpty {
-            VStack(spacing: 6) {
-                Image(systemName: "doc.on.clipboard")
-                    .font(.system(size: 20))
-                    .foregroundStyle(.white.opacity(0.4))
-                Text("Clipboard is empty")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.55))
-                Text("Copy text anywhere and it will appear here for quick access.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.4))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            NotchEmptyStateView(
+                icon: "doc.on.clipboard",
+                title: "Clipboard is empty",
+                subtitle: "Copy text anywhere on your Mac and it will appear here for instant reuse."
+            )
         } else {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 6) {

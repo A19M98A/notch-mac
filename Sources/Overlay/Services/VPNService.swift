@@ -40,6 +40,9 @@ final class VPNService: ObservableObject {
     @Published var feedbackIsError: Bool = false
 
     private var pollTimer: Timer?
+    private var isRefreshInFlight: Bool = false
+    private let refreshLock = NSLock()
+    private static let scutilRegex = try? NSRegularExpression(pattern: #"^\s*(\*|\s)\s*\((\w+)\)\s+\S+\s+\S+\s+\([^)]*\)\s+"([^"]*)""#)
     private let fm = FileManager.default
     private let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
     private let helperPath = "/usr/local/libexec/overlay-vpn-core.sh"
@@ -200,9 +203,10 @@ esac
         ensureConfigDir()
         loadStore()
         refresh()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
             self?.refresh()
         }
+        pollTimer?.tolerance = 1.5
     }
 
     deinit {
@@ -260,15 +264,30 @@ esac
     }
 
     func refresh() {
+        refreshLock.lock()
+        if isRefreshInFlight {
+            refreshLock.unlock()
+            return
+        }
+        isRefreshInFlight = true
+        refreshLock.unlock()
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
+            defer {
+                self.refreshLock.lock()
+                self.isRefreshInFlight = false
+                self.refreshLock.unlock()
+            }
 
+            // Fast in-process tunnel interface check (0.01ms via getifaddrs, zero subprocess)
+            let tunnelIface = Self.detectActiveIPv4TunnelInterface()
+            let hasActiveTunnel = !tunnelIface.isEmpty
             let neList = self.querySystemVPNs()
-            let sbPID = self.findRunningPID(pidFile: self.singBoxPIDFile, processMatch: "sing-box")
-            let ocPID = self.findRunningPID(pidFile: self.openConnectPIDFile, processMatch: "openconnect")
+            let sbPID = self.findRunningPID(pidFile: self.singBoxPIDFile, processMatch: "sing-box", allowSubprocessFallback: hasActiveTunnel)
+            let ocPID = self.findRunningPID(pidFile: self.openConnectPIDFile, processMatch: "openconnect", allowSubprocessFallback: hasActiveTunnel)
             let connectedNE = neList.first(where: { $0.extraArgs == "Connected" })
             let savedSession = self.loadActiveSession()
-            let tunnelIface = self.detectTunnelInterface()
 
             var status = VPNLiveStatus()
             if let pid = sbPID {
@@ -297,19 +316,21 @@ esac
                 status.providerLabel = ne.displayName
                 status.iface = tunnelIface
             } else if !tunnelIface.isEmpty {
-                // External tunnel interface detected even if started outside Overlay
                 status.connected = true
                 status.providerKind = "tunnel"
                 status.providerLabel = "VPN Tunnel (\(tunnelIface))"
                 status.iface = tunnelIface
             } else if savedSession != nil {
-                // Process is no longer running; clear stale session marker
                 self.clearActiveSession()
             }
 
             DispatchQueue.main.async {
-                self.systemVPNs = neList
-                self.liveStatus = status
+                if self.systemVPNs != neList {
+                    self.systemVPNs = neList
+                }
+                if self.liveStatus != status {
+                    self.liveStatus = status
+                }
                 if status.connected, let activeID = status.activeServerID, self.store.selectedServerID != activeID {
                     self.store.selectedServerID = activeID
                 }
@@ -1090,11 +1111,9 @@ esac
     }
 
     private func querySystemVPNs() -> [VPNServerConfig] {
+        guard let regex = Self.scutilRegex else { return [] }
         let out = runProcess(executable: "/usr/sbin/scutil", arguments: ["--nc", "list"])
         var list: [VPNServerConfig] = []
-        // Example: * (Connected)   UUID IPSec (bundle) "V2BOX"
-        let pattern = #"^\s*(\*|\s)\s*\((\w+)\)\s+\S+\s+\S+\s+\([^)]*\)\s+"([^"]*)""#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         for line in out.components(separatedBy: .newlines) {
             let ns = line as NSString
             guard let m = regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
@@ -1115,20 +1134,15 @@ esac
         return list
     }
 
-    private func findRunningPID(pidFile: String, processMatch: String) -> Int? {
+    private func findRunningPID(pidFile: String, processMatch: String, allowSubprocessFallback: Bool = true) -> Int? {
         if let raw = try? String(contentsOfFile: pidFile, encoding: .utf8),
            let pid = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 {
             if kill(pid_t(pid), 0) == 0 || errno == EPERM {
                 return pid
             }
         }
-        // Use pgrep (fast, tiny output, sees root-owned processes too)
-        let args: [String]
-        if processMatch == "sing-box" {
-            args = ["-f", "sing-box run"]
-        } else {
-            args = ["-x", processMatch]
-        }
+        guard allowSubprocessFallback else { return nil }
+        let args: [String] = processMatch == "sing-box" ? ["-f", "sing-box run"] : ["-x", processMatch]
         let (rc, out) = runProcessWithStatus(executable: "/usr/bin/pgrep", arguments: args)
         if rc == 0 {
             for line in out.components(separatedBy: .newlines) {
@@ -1140,17 +1154,29 @@ esac
         return nil
     }
 
-    private func detectTunnelInterface() -> String {
-        let out = runProcess(executable: "/usr/sbin/netstat", arguments: ["-rn", "-f", "inet"])
-        for line in out.components(separatedBy: .newlines) {
-            let cols = line.split(whereSeparator: { $0.isWhitespace })
-            if cols.count >= 4 {
-                let dest = String(cols[0])
-                let iface = String(cols[3])
-                if (dest == "default" || dest == "0/1" || dest == "128.0/1" || dest == "1" || dest == "172.19.0.1") && iface.hasPrefix("utun") {
-                    return iface
+    /// Zero-subprocess check for an active IPv4 `utun*` interface via Darwin `getifaddrs`.
+    private static func detectActiveIPv4TunnelInterface() -> String {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return ""
+        }
+        defer { freeifaddrs(firstAddr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let addr = cursor {
+            let flags = Int32(addr.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isRunning = (flags & IFF_RUNNING) != 0
+            if isUp && isRunning,
+               let namePtr = addr.pointee.ifa_name,
+               let sa = addr.pointee.ifa_addr,
+               Int32(sa.pointee.sa_family) == AF_INET {
+                let name = String(cString: namePtr)
+                if name.hasPrefix("utun") {
+                    return name
                 }
             }
+            cursor = addr.pointee.ifa_next
         }
         return ""
     }

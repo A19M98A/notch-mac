@@ -115,19 +115,11 @@ struct NotificationsTabView: View {
     }
 
     private var emptyAlertsPlaceholder: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "bell.slash")
-                .font(.system(size: 20))
-                .foregroundColor(Color.white.opacity(0.4))
-            Text("No notifications yet")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(Color.white.opacity(0.55))
-            Text("Incoming Telegram, Messages, Discord, and system notifications appear instantly under the Notch.")
-                .font(.system(size: 10))
-                .foregroundColor(Color.white.opacity(0.4))
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        NotchEmptyStateView(
+            icon: "bell.slash",
+            title: "No notifications yet",
+            subtitle: "Incoming Telegram, Messages, Discord, and system notifications appear instantly under the Notch."
+        )
     }
 
     private func notificationRow(_ notif: CapturedNotification) -> some View {

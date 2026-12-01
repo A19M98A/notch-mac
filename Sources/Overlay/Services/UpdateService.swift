@@ -58,7 +58,7 @@ final class UpdateService: NSObject, ObservableObject {
     @Published var isBundleSignedPersistently: Bool = false
 
     var currentVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.1.0"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.4.0"
     }
 
     var hasUpdateAvailable: Bool {

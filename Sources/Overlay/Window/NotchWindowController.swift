@@ -163,6 +163,19 @@ final class NotchWindowController: NSWindowController {
         let mouseLocation = NSEvent.mouseLocation // Screen coordinates (origin bottom-left)
         let frame = window.frame
 
+        // Ultra-fast early exit on normal mouse movement anywhere outside the top notch zone while idle
+        if event.type == .mouseMoved &&
+           appState.displayState == .idle &&
+           !appState.showVolumeHUD &&
+           !appState.timerService.isAlarmRinging &&
+           appState.notificationService.activePopup == nil &&
+           mouseLocation.y < frame.maxY - 46 {
+            if !window.ignoresMouseEvents {
+                window.ignoresMouseEvents = true
+            }
+            return
+        }
+
         if event.type == .leftMouseUp {
             cancelPendingFileDragOpen()
         }

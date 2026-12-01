@@ -74,7 +74,16 @@ final class MediaRemoteService: ObservableObject {
     private var pollTimer: Timer?
     private var tickTimer: Timer?
     private var mrHandle: UnsafeMutableRawPointer?
-    private var artworkCache: [String: NSImage] = [:]
+    private let artworkCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 28
+        return c
+    }()
+    private let scriptQueue = DispatchQueue(label: "com.amin.notchpulse.applescript", qos: .utility)
+    private var compiledScripts: [String: NSAppleScript] = [:]
+    private var isMediaPollingInFlight: Bool = false
+    private let pollLock = NSLock()
+    private var isMediaDeckVisible: Bool = false
 
     private typealias MRGetNowPlayingInfoFn = @convention(c) (DispatchQueue, @escaping @convention(block) (CFDictionary?) -> Void) -> Void
     private typealias MRSendCommandFn = @convention(c) (UInt32, CFDictionary?) -> Bool
@@ -85,31 +94,49 @@ final class MediaRemoteService: ObservableObject {
     init() {
         loadMediaRemote()
         refreshNowPlaying()
-
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.refreshNowPlaying()
-        }
-
-        // Smooth 0.5s progress tick for playing sessions
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            var changed = false
-            for i in self.sessions.indices {
-                if self.sessions[i].isPlaying && self.sessions[i].duration > 0 {
-                    self.sessions[i].elapsed = min(self.sessions[i].duration, self.sessions[i].elapsed + 0.5)
-                    changed = true
-                }
-            }
-            if changed {
-                self.syncPrimaryTrack()
-            }
-        }
+        configureTimers()
     }
 
     deinit {
         pollTimer?.invalidate()
         tickTimer?.invalidate()
         if let h = mrHandle { dlclose(h) }
+    }
+
+    /// Adjusts polling rate & elapsed-scrubber timer based on whether the Media tab is currently open.
+    func setMediaDeckVisible(_ visible: Bool) {
+        guard isMediaDeckVisible != visible else { return }
+        isMediaDeckVisible = visible
+        configureTimers()
+        if visible {
+            refreshNowPlaying()
+        }
+    }
+
+    private func configureTimers() {
+        pollTimer?.invalidate()
+        let interval: TimeInterval = isMediaDeckVisible ? 2.5 : 5.5
+        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.refreshNowPlaying()
+        }
+
+        tickTimer?.invalidate()
+        tickTimer = nil
+        if isMediaDeckVisible {
+            tickTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                var changed = false
+                for i in self.sessions.indices {
+                    if self.sessions[i].isPlaying && self.sessions[i].duration > 0 {
+                        self.sessions[i].elapsed = min(self.sessions[i].duration, self.sessions[i].elapsed + 0.5)
+                        changed = true
+                    }
+                }
+                if changed {
+                    self.syncPrimaryTrack()
+                }
+            }
+        }
     }
 
     private func loadMediaRemote() {
@@ -141,7 +168,18 @@ final class MediaRemoteService: ObservableObject {
     }
 
     func refreshNowPlaying() {
+        pollLock.lock()
+        if isMediaPollingInFlight {
+            pollLock.unlock()
+            return
+        }
+        isMediaPollingInFlight = true
+        pollLock.unlock()
+
         let axTrusted = AXIsProcessTrusted()
+        let deckVisible = isMediaDeckVisible
+        let previousBrowserBundles = Set(sessions.map(\.bundleID))
+
         DispatchQueue.main.async {
             if self.hasAccessibilityPermission != axTrusted {
                 self.hasAccessibilityPermission = axTrusted
@@ -149,16 +187,34 @@ final class MediaRemoteService: ObservableObject {
         }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
+            defer {
+                self.pollLock.lock()
+                self.isMediaPollingInFlight = false
+                self.pollLock.unlock()
+            }
             var collected: [MediaSession] = []
             var representedBundleIDs = Set<String>()
 
-            // 1. Spotify (direct AppleScript — supports independent control even when YouTube is also playing)
             let runningApps = NSWorkspace.shared.runningApplications
             let runningByBundle = Dictionary(grouping: runningApps.compactMap { app -> (String, NSRunningApplication)? in
                 guard let bid = app.bundleIdentifier else { return nil }
                 return (bid, app)
             }, by: { $0.0 })
 
+            // Pre-check CoreAudio active output apps first so we skip expensive browser AppleScript scans when silent & collapsed
+            var preScannedAudioSessions: [MediaSession] = []
+            var anyBrowserOutputtingAudio = false
+            if #available(macOS 14.2, *) {
+                preScannedAudioSessions = self.queryActiveCoreAudioApps(excludingBundles: [])
+                anyBrowserOutputtingAudio = preScannedAudioSessions.contains { s in
+                    let b = s.bundleID.lowercased()
+                    return b.contains("chrome") || b.contains("safari") || b.contains("brave") || b.contains("edge") || b.contains("browser") || b.contains("webkit")
+                }
+            } else {
+                anyBrowserOutputtingAudio = true
+            }
+
+            // 1. Spotify
             if let spotifyApp = runningByBundle["com.spotify.client"]?.first?.1,
                let sp = self.querySpotify(app: spotifyApp) {
                 collected.append(sp)
@@ -172,7 +228,7 @@ final class MediaRemoteService: ObservableObject {
                 representedBundleIDs.insert("com.apple.Music")
             }
 
-            // 3. Web Browsers (YouTube, YouTube Music, SoundCloud, Twitch, Spotify Web, Vimeo, Netflix)
+            // 3. Web Browsers (scan when Media tab is open, browser is outputting audio, or browser already had a media tab)
             let browserBundles: [(bundleID: String, appName: String, isSafari: Bool)] = [
                 ("com.google.Chrome", "Google Chrome", false),
                 ("company.thebrowser.Browser", "Arc", false),
@@ -181,7 +237,8 @@ final class MediaRemoteService: ObservableObject {
                 ("com.apple.Safari", "Safari", true)
             ]
             for b in browserBundles {
-                if let app = runningByBundle[b.bundleID]?.first?.1 {
+                let shouldScanBrowser = deckVisible || anyBrowserOutputtingAudio || previousBrowserBundles.contains(b.bundleID)
+                if shouldScanBrowser, let app = runningByBundle[b.bundleID]?.first?.1 {
                     let tabs = self.queryBrowserMediaTabs(appName: b.appName, bundleID: b.bundleID, icon: app.icon, pid: app.processIdentifier, isSafari: b.isSafari)
                     if !tabs.isEmpty {
                         collected.append(contentsOf: tabs)
@@ -190,7 +247,7 @@ final class MediaRemoteService: ObservableObject {
                 }
             }
 
-            // 4. System MediaRemote (catches system-registered players like Podcasts, TV, QuickTime, etc.)
+            // 4. System MediaRemote (catches Podcasts, TV, QuickTime, etc.)
             if let mrSession = self.queryMediaRemoteSync() {
                 let alreadyCovered = collected.contains { existing in
                     existing.title.lowercased() == mrSession.title.lowercased()
@@ -200,20 +257,20 @@ final class MediaRemoteService: ObservableObject {
                 }
             }
 
-            // 5. Active Audio Apps via CoreAudio Process List (Telegram, Discord, VLC, IINA, Games, etc. — macOS 14.2+)
-            if #available(macOS 14.2, *) {
-                let audioSessions = self.queryActiveCoreAudioApps(excludingBundles: representedBundleIDs)
-                collected.append(contentsOf: audioSessions)
+            // 5. Append remaining CoreAudio active apps (Telegram, Discord, VLC, IINA, etc.)
+            for audioSess in preScannedAudioSessions where !representedBundleIDs.contains(audioSess.bundleID) {
+                collected.append(audioSess)
             }
 
-            // Sort: actively playing first, then keep deterministic order
             collected.sort { lhs, rhs in
                 if lhs.isPlaying != rhs.isPlaying { return lhs.isPlaying }
                 return lhs.sourceName.localizedCaseInsensitiveCompare(rhs.sourceName) == .orderedAscending
             }
 
             DispatchQueue.main.async {
-                self.sessions = collected
+                if self.sessions != collected {
+                    self.sessions = collected
+                }
                 if let sel = self.selectedSessionID, !collected.contains(where: { $0.id == sel }) {
                     self.selectedSessionID = collected.first(where: { $0.isPlaying })?.id ?? collected.first?.id
                 } else if self.selectedSessionID == nil {
@@ -225,8 +282,9 @@ final class MediaRemoteService: ObservableObject {
     }
 
     private func syncPrimaryTrack() {
+        let nextTrack: NowPlayingTrack
         if let active = activeSession {
-            track = NowPlayingTrack(
+            nextTrack = NowPlayingTrack(
                 title: active.title,
                 artist: active.artist.isEmpty ? active.sourceName : active.artist,
                 album: active.sourceName,
@@ -238,7 +296,10 @@ final class MediaRemoteService: ObservableObject {
                 sourceApp: active.sourceName
             )
         } else {
-            track = NowPlayingTrack()
+            nextTrack = NowPlayingTrack()
+        }
+        if track != nextTrack {
+            track = nextTrack
         }
     }
 
@@ -929,9 +990,10 @@ final class MediaRemoteService: ObservableObject {
 
     private func fetchCachedImage(urlString: String) -> NSImage? {
         guard !urlString.isEmpty, let url = URL(string: urlString) else { return nil }
-        if let cached = artworkCache[urlString] { return cached }
+        let key = urlString as NSString
+        if let cached = artworkCache.object(forKey: key) { return cached }
         if let data = try? Data(contentsOf: url), let img = NSImage(data: data) {
-            artworkCache[urlString] = img
+            artworkCache.setObject(img, forKey: key)
             return img
         }
         return nil
@@ -943,11 +1005,25 @@ final class MediaRemoteService: ObservableObject {
     }
 
     private func runAppleScriptWithError(_ source: String) -> (Bool, String?) {
-        var error: NSDictionary?
-        guard let script = NSAppleScript(source: source) else { return (false, nil) }
-        let result = script.executeAndReturnError(&error)
-        if error != nil { return (false, nil) }
-        return (true, result.stringValue)
+        scriptQueue.sync {
+            var error: NSDictionary?
+            let script: NSAppleScript
+            if let cached = compiledScripts[source] {
+                script = cached
+            } else {
+                guard let created = NSAppleScript(source: source) else { return (false, nil) }
+                var compileErr: NSDictionary?
+                created.compileAndReturnError(&compileErr)
+                if compileErr != nil { return (false, nil) }
+                if compiledScripts.count < 24 {
+                    compiledScripts[source] = created
+                }
+                script = created
+            }
+            let result = script.executeAndReturnError(&error)
+            if error != nil { return (false, nil) }
+            return (true, result.stringValue)
+        }
     }
 
     private func sendHIDMediaKey(_ keyType: Int32) {

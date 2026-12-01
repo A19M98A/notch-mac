@@ -15,16 +15,33 @@ final class NetworkMonitorService: ObservableObject {
     private var baselineIn: UInt64 = 0
     private var baselineOut: UInt64 = 0
     private var initialized: Bool = false
+    private var isActivelyVisible: Bool = false
 
     init() {
+        // Capture kernel interface baseline once on launch; live 1s sampling runs only when visible
         sample()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.sample()
-        }
     }
 
     deinit {
         timer?.invalidate()
+    }
+
+    /// Enables 1s network rate sampling only when Peek, Monitor tab, or Top-Right HUD Network is visible.
+    /// Session total download/upload bytes remain 100% accurate because kernel interface counters are cumulative.
+    func setSamplingActive(_ active: Bool) {
+        guard isActivelyVisible != active else { return }
+        isActivelyVisible = active
+        if active {
+            sample()
+            if timer == nil {
+                timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    self?.sample()
+                }
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
     }
 
     var downSpeedParts: (value: String, unit: String) { Self.splitRate(downloadBytesPerSec) }
@@ -65,10 +82,18 @@ final class NetworkMonitorService: ObservableObject {
         let totOut = rawOut >= baselineOut ? (rawOut - baselineOut) : totalUploadBytes + deltaOut
 
         DispatchQueue.main.async {
-            self.downloadBytesPerSec = downRate
-            self.uploadBytesPerSec = upRate
-            self.totalDownloadBytes = totIn
-            self.totalUploadBytes = totOut
+            if abs(self.downloadBytesPerSec - downRate) >= 64 || (downRate == 0 && self.downloadBytesPerSec != 0) {
+                self.downloadBytesPerSec = downRate
+            }
+            if abs(self.uploadBytesPerSec - upRate) >= 64 || (upRate == 0 && self.uploadBytesPerSec != 0) {
+                self.uploadBytesPerSec = upRate
+            }
+            if self.totalDownloadBytes != totIn {
+                self.totalDownloadBytes = totIn
+            }
+            if self.totalUploadBytes != totOut {
+                self.totalUploadBytes = totOut
+            }
         }
     }
 

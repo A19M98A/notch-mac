@@ -93,8 +93,10 @@ final class SystemMonitorService: ObservableObject {
 
     private var sampleTimer: Timer?
     private var prevCPUTicks: [UInt32] = []
+    private var isNotchTabVisible: Bool = false
+    private var slowTickCounter: Int = 0
 
-    // FPS measurement via CVDisplayLink
+    // FPS measurement via CVDisplayLink (runs ONLY when FPS is actively displayed)
     private var displayLink: CVDisplayLink?
     private let fpsLock = NSLock()
     private var frameCounter: Int = 0
@@ -113,12 +115,7 @@ final class SystemMonitorService: ObservableObject {
         }
         self.ramTotalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
         updateDisplayRefreshCeiling()
-        startDisplayLink()
-        sampleAll()
-
-        sampleTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
-            self?.sampleAll()
-        }
+        syncActiveState()
     }
 
     deinit {
@@ -126,48 +123,90 @@ final class SystemMonitorService: ObservableObject {
         stopDisplayLink()
     }
 
+    func setNotchTabVisible(_ visible: Bool) {
+        guard isNotchTabVisible != visible else { return }
+        isNotchTabVisible = visible
+        syncActiveState()
+    }
+
     func updatePreferences(_ mutate: (inout SystemMonitorPreferences) -> Void) {
         mutate(&prefs)
         savePreferences()
+        syncActiveState()
+    }
+
+    /// Starts or stops timers and CVDisplayLink so zero CPU/GPU wakeups occur when neither the Monitor tab nor HUD is visible.
+    private func syncActiveState() {
+        let shouldMonitor = isNotchTabVisible || prefs.hudEnabled
+        let needsFPS = (isNotchTabVisible && prefs.showFPS) || (prefs.hudEnabled && prefs.hudShowFPS)
+
+        if needsFPS {
+            startDisplayLink()
+        } else {
+            stopDisplayLink()
+        }
+
+        if shouldMonitor {
+            if sampleTimer == nil {
+                slowTickCounter = 0
+                sampleAll(includeSlowMetrics: true)
+                sampleTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                    guard let self else { return }
+                    self.slowTickCounter = (self.slowTickCounter + 1) % 8
+                    self.sampleAll(includeSlowMetrics: self.slowTickCounter == 0)
+                }
+            }
+        } else {
+            sampleTimer?.invalidate()
+            sampleTimer = nil
+        }
     }
 
     // MARK: - Periodic Sampling
 
-    func sampleAll() {
+    func sampleAll(includeSlowMetrics: Bool = false) {
         let fpsSnap = readMeasuredFPS()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let cpu = self.sampleCPUUsage()
             let gpu = Self.sampleGPUUsage()
             let ram = Self.sampleRAMUsage(totalBytes: ProcessInfo.processInfo.physicalMemory)
-            let disk = Self.sampleDiskUsage()
-            let batt = Self.sampleBattery()
+            let disk = includeSlowMetrics ? Self.sampleDiskUsage() : nil
+            let batt = includeSlowMetrics ? Self.sampleBattery() : nil
             let (thermLabel, thermLvl) = Self.sampleThermalState()
             let uptime = Self.formatUptime(ProcessInfo.processInfo.systemUptime)
 
             DispatchQueue.main.async {
-                self.cpuUsagePercent = cpu
+                if abs(self.cpuUsagePercent - cpu) >= 0.3 {
+                    self.cpuUsagePercent = cpu
+                }
                 self.cpuHistory.append(cpu)
                 if self.cpuHistory.count > 24 { self.cpuHistory.removeFirst() }
 
-                self.gpuUsagePercent = gpu
+                if abs(self.gpuUsagePercent - gpu) >= 0.3 {
+                    self.gpuUsagePercent = gpu
+                }
                 self.gpuHistory.append(gpu)
                 if self.gpuHistory.count > 24 { self.gpuHistory.removeFirst() }
 
-                self.ramUsedGB = ram.usedGB
-                self.ramUsagePercent = ram.percent
+                if abs(self.ramUsedGB - ram.usedGB) >= 0.05 { self.ramUsedGB = ram.usedGB }
+                if abs(self.ramUsagePercent - ram.percent) >= 0.3 { self.ramUsagePercent = ram.percent }
 
-                self.currentFPS = fpsSnap
+                if self.currentFPS != fpsSnap { self.currentFPS = fpsSnap }
 
-                self.diskUsedGB = disk.usedGB
-                self.diskTotalGB = disk.totalGB
-                self.diskUsagePercent = disk.percent
+                if let disk {
+                    if abs(self.diskUsedGB - disk.usedGB) >= 0.2 { self.diskUsedGB = disk.usedGB }
+                    if abs(self.diskTotalGB - disk.totalGB) >= 0.2 { self.diskTotalGB = disk.totalGB }
+                    if abs(self.diskUsagePercent - disk.percent) >= 0.2 { self.diskUsagePercent = disk.percent }
+                }
 
-                self.batteryPercent = batt.percent
-                self.isCharging = batt.charging
-                self.thermalLabel = thermLabel
-                self.thermalLevel = thermLvl
-                self.uptimeFormatted = uptime
+                if let batt {
+                    if self.batteryPercent != batt.percent { self.batteryPercent = batt.percent }
+                    if self.isCharging != batt.charging { self.isCharging = batt.charging }
+                }
+                if self.thermalLabel != thermLabel { self.thermalLabel = thermLabel }
+                if self.thermalLevel != thermLvl { self.thermalLevel = thermLvl }
+                if self.uptimeFormatted != uptime { self.uptimeFormatted = uptime }
             }
         }
     }
@@ -185,9 +224,14 @@ final class SystemMonitorService: ObservableObject {
     }
 
     private func startDisplayLink() {
+        guard displayLink == nil else { return }
         var link: CVDisplayLink?
         guard CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess, let link else { return }
         self.displayLink = link
+        fpsLock.lock()
+        frameCounter = 0
+        lastFPSTimestamp = CACurrentMediaTime()
+        fpsLock.unlock()
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, userInfo in

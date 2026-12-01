@@ -156,6 +156,40 @@ final class AppState: ObservableObject {
                 self?.triggerVolumeHUD()
             }
             .store(in: &cancellables)
+
+        // Coordinate active telemetry & polling rates dynamically based on what UI is visible
+        Publishers.CombineLatest3($displayState, $selectedTab, $showVolumeHUD)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _, _, _ in
+                self?.syncActivePollingState()
+            }
+            .store(in: &cancellables)
+
+        systemMonitor.$prefs
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncActivePollingState()
+            }
+            .store(in: &cancellables)
+
+        syncActivePollingState()
+    }
+
+    private func syncActivePollingState() {
+        let isExpanded = displayState == .expanded
+        let isPeek = displayState == .peek || (displayState == .idle && showVolumeHUD)
+        let isMonitorTab = isExpanded && selectedTab == .monitor
+        let isMediaTab = isExpanded && selectedTab == .media
+        let isMixerOrMicTab = isExpanded && (selectedTab == .mixer || selectedTab == .mic)
+
+        systemMonitor.setNotchTabVisible(isMonitorTab)
+        mediaService.setMediaDeckVisible(isMediaTab)
+        perAppMixer.setMixerVisible(isMixerOrMicTab)
+
+        let needsNetRate = (isPeek && prefs.showNetworkSpeedOnHover) ||
+                           (isMonitorTab && systemMonitor.prefs.showNetwork) ||
+                           (systemMonitor.prefs.hudEnabled && systemMonitor.prefs.hudShowNetwork)
+        networkMonitor.setSamplingActive(needsNetRate)
     }
 
     func setTabEnabled(_ tab: NotchTab, enabled: Bool) {

@@ -104,29 +104,17 @@ struct MixerTabView: View {
 
             // Per-App Audio Sources List (Volume + Output Device Route + Spatial Ear Mode)
             if !perAppMixer.supportsPerAppMixing {
-                VStack(spacing: 6) {
-                    Image(systemName: "slider.vertical.3")
-                        .font(.system(size: 18))
-                        .foregroundStyle(.white.opacity(0.45))
-                    Text("Per-app volume & routing requires macOS 14.2+")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.7))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                NotchEmptyStateView(
+                    icon: "slider.vertical.3",
+                    title: "Requires macOS 14.2 or newer",
+                    subtitle: "Per-app volume mixing and spatial ear routing use CoreAudio Process Taps."
+                )
             } else if perAppMixer.apps.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "waveform.slash")
-                        .font(.system(size: 20))
-                        .foregroundStyle(.white.opacity(0.4))
-                    Text("No active audio apps detected")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.55))
-                    Text("Play audio in Chrome, Spotify, Music, or Discord to mix & route individually.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.4))
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                NotchEmptyStateView(
+                    icon: "waveform.slash",
+                    title: "No active audio apps detected",
+                    subtitle: "Play audio in Chrome, Spotify, Music, or Discord to mix & route individually."
+                )
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 6) {

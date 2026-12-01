@@ -4,7 +4,7 @@ import CoreAudio
 import AudioToolbox
 import Combine
 
-struct AudioAppSource: Identifiable {
+struct AudioAppSource: Identifiable, Equatable {
     let id: AudioObjectID // CoreAudio Process Object ID
     let pid: pid_t
     let name: String
@@ -16,6 +16,19 @@ struct AudioAppSource: Identifiable {
     var targetDeviceUID: String? // nil = System Default
     var channelMode: PairPlayChannelMode
     var tapActive: Bool
+
+    static func == (lhs: AudioAppSource, rhs: AudioAppSource) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.pid == rhs.pid &&
+        lhs.name == rhs.name &&
+        lhs.bundleID == rhs.bundleID &&
+        lhs.isRunningOutput == rhs.isRunningOutput &&
+        abs(lhs.volume - rhs.volume) < 0.002 &&
+        lhs.isMuted == rhs.isMuted &&
+        lhs.targetDeviceUID == rhs.targetDeviceUID &&
+        lhs.channelMode == rhs.channelMode &&
+        lhs.tapActive == rhs.tapActive
+    }
 }
 
 /// Manages real-time per-app volume mixing, per-app output device routing (e.g. Discord -> AirPods, Spotify -> Speakers),
@@ -35,20 +48,69 @@ final class PerAppAudioMixer: ObservableObject {
     private var savedRoutes: [String: String] = [:] // bundleKey -> targetDeviceUID
     private var savedChannels: [String: PairPlayChannelMode] = [:]
     private var pollTimer: Timer?
+    private var isMixerVisible: Bool = false
+    private var appMetadataCache: [pid_t: (name: String, icon: NSImage, isRegular: Bool)] = [:]
+    private var processListListenerBlock: AudioObjectPropertyListenerBlock?
+    private let listenerQueue = DispatchQueue(label: "com.amin.notchpulse.coreaudio.listener", qos: .utility)
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     init() {
         if #available(macOS 14.2, *) {
             refreshAudioProcesses()
-            pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-                self?.refreshAudioProcesses()
-            }
+            installProcessListListener()
+            configurePollTimer()
         }
     }
 
     deinit {
         pollTimer?.invalidate()
+        removeProcessListListener()
         teardownAllTaps()
+    }
+
+    func setMixerVisible(_ visible: Bool) {
+        guard isMixerVisible != visible else { return }
+        isMixerVisible = visible
+        configurePollTimer()
+        if visible {
+            refreshAudioProcesses()
+        }
+    }
+
+    private func configurePollTimer() {
+        guard #available(macOS 14.2, *) else { return }
+        pollTimer?.invalidate()
+        let interval: TimeInterval = isMixerVisible ? 2.0 : 10.0
+        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.refreshAudioProcesses()
+        }
+    }
+
+    private func installProcessListListener() {
+        guard #available(macOS 14.2, *) else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.main.async {
+                self?.refreshAudioProcesses()
+            }
+        }
+        processListListenerBlock = block
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, listenerQueue, block)
+    }
+
+    private func removeProcessListListener() {
+        guard #available(macOS 14.2, *), let block = processListListenerBlock else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, listenerQueue, block)
+        processListListenerBlock = nil
     }
 
     func refreshAudioProcesses() {
@@ -78,10 +140,23 @@ final class PerAppAudioMixer: ObservableObject {
             let isRunning = getProcessIsRunningOutput(procObjID)
             let bundleID = getProcessBundleID(procObjID) ?? ""
 
-            let runningApp = NSRunningApplication(processIdentifier: pid)
-            let appName = runningApp?.localizedName ?? fallbackName(for: bundleID, pid: pid)
+            let cachedMeta = appMetadataCache[pid]
+            let appName: String
+            let icon: NSImage
+            let isRegularApp: Bool
+            if let cachedMeta {
+                appName = cachedMeta.name
+                icon = cachedMeta.icon
+                isRegularApp = cachedMeta.isRegular
+            } else {
+                let runningApp = NSRunningApplication(processIdentifier: pid)
+                appName = runningApp?.localizedName ?? fallbackName(for: bundleID, pid: pid)
+                icon = runningApp?.icon ?? NSImage(systemSymbolName: "app.fill", accessibilityDescription: nil) ?? NSImage()
+                isRegularApp = runningApp?.activationPolicy == .regular
+                if appMetadataCache.count > 128 { appMetadataCache.removeAll(keepingCapacity: true) }
+                appMetadataCache[pid] = (appName, icon, isRegularApp)
+            }
 
-            let isRegularApp = runningApp?.activationPolicy == .regular
             let isHelperWithAudio = isRunning && !appName.isEmpty
             if !isRegularApp && !isHelperWithAudio {
                 continue
@@ -96,7 +171,6 @@ final class PerAppAudioMixer: ObservableObject {
             let muted = savedMutes[key] ?? false
             let route = savedRoutes[key]
             let chMode = savedChannels[key] ?? .stereo
-            let icon = runningApp?.icon ?? NSImage(systemSymbolName: "app.fill", accessibilityDescription: nil) ?? NSImage()
 
             activeIDs.insert(procObjID)
             discovered.append(AudioAppSource(
@@ -127,7 +201,9 @@ final class PerAppAudioMixer: ObservableObject {
         }
 
         DispatchQueue.main.async {
-            self.apps = discovered
+            if self.apps != discovered {
+                self.apps = discovered
+            }
         }
     }
 

@@ -11,6 +11,7 @@ struct NotchRootView: View {
     @EnvironmentObject var networkMonitor: NetworkMonitorService
     @EnvironmentObject var timerService: TimerService
     @EnvironmentObject var terminalService: TerminalService
+    @EnvironmentObject var systemMonitor: SystemMonitorService
 
     @State private var alarmPulse: Bool = false
 
@@ -593,88 +594,74 @@ struct NotchRootView: View {
     // MARK: - Expanded Panel
 
     private var expandedContent: some View {
-        VStack(spacing: 12) {
-            // Header with Visible Tabs, Settings & Pin Control
-            HStack(spacing: 3) {
+        VStack(spacing: 10) {
+            // Header with Visible Tabs & Quick Utility Actions
+            HStack(spacing: 4) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 3) {
                         ForEach(appState.visibleTabs) { tab in
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.16)) {
+                            NotchTabPillButton(
+                                title: tab.rawValue,
+                                symbol: tab.sfSymbol,
+                                isSelected: appState.selectedTab == tab
+                            ) {
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
                                     appState.selectedTab = tab
                                 }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: tab.sfSymbol)
-                                        .font(.system(size: 10, weight: .semibold))
-                                    Text(tab.rawValue)
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                }
-                                .padding(.horizontal, 6.5)
-                                .padding(.vertical, 5)
-                                .background(
-                                    Capsule()
-                                        .fill(appState.selectedTab == tab ? Color.white.opacity(0.18) : Color.clear)
-                                )
-                                .foregroundStyle(appState.selectedTab == tab ? .white : .white.opacity(0.58))
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
 
                 Spacer(minLength: 4)
 
-                Button {
-                    appState.isPinned = false
-                    appState.setDisplayState(.idle)
-                    TerminalWindowController.toggle(appState: appState)
-                } label: {
-                    let hasTabs = !terminalService.tabs.isEmpty
-                    let visible = terminalService.isWindowVisible
-                    Image(systemName: "terminal.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(visible ? .cyan : (hasTabs ? .green : Color.white.opacity(0.65)))
-                        .padding(6)
-                        .background(Circle().fill(visible ? Color.cyan.opacity(0.20) : Color.white.opacity(0.08)))
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Under-Notch Terminal (⌥T) — sessions stay alive")
+                HStack(spacing: 5) {
+                    NotchIconCircleButton(
+                        symbol: "pip.fill",
+                        activeColor: .green,
+                        isActive: systemMonitor.prefs.hudEnabled,
+                        iconSize: 10
+                    ) {
+                        SystemHUDWindowController.toggle(appState: appState)
+                    }
+                    .help(systemMonitor.prefs.hudEnabled ? "Hide Top-Right System HUD" : "Show Top-Right System HUD (FPS / CPU / GPU)")
 
-                Button {
-                    appState.isPinned = false
-                    appState.setDisplayState(.idle)
-                    SettingsWindowController.show(appState: appState)
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .padding(6)
-                        .background(Circle().fill(Color.white.opacity(0.08)))
-                }
-                .buttonStyle(.plain)
-                .help("Notch Settings")
+                    NotchIconCircleButton(
+                        symbol: "terminal.fill",
+                        activeColor: terminalService.isWindowVisible ? .cyan : .green,
+                        isActive: terminalService.isWindowVisible || !terminalService.tabs.isEmpty,
+                        iconSize: 10
+                    ) {
+                        appState.isPinned = false
+                        appState.setDisplayState(.idle)
+                        TerminalWindowController.toggle(appState: appState)
+                    }
+                    .help("Toggle Under-Notch Terminal (⌥T) — sessions stay alive")
 
-                Button {
-                    appState.togglePin()
-                } label: {
-                    Image(systemName: appState.isPinned ? "pin.fill" : "pin")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(appState.isPinned ? .orange : .white.opacity(0.55))
-                        .padding(6)
-                        .background(
-                            Circle()
-                                .fill(appState.isPinned ? Color.orange.opacity(0.18) : Color.white.opacity(0.08))
-                        )
+                    NotchIconCircleButton(
+                        symbol: "gearshape.fill",
+                        iconSize: 10.5
+                    ) {
+                        appState.isPinned = false
+                        appState.setDisplayState(.idle)
+                        SettingsWindowController.show(appState: appState)
+                    }
+                    .help("NotchPulse Settings")
+
+                    NotchIconCircleButton(
+                        symbol: appState.isPinned ? "pin.fill" : "pin",
+                        activeColor: .orange,
+                        isActive: appState.isPinned,
+                        iconSize: 10.5
+                    ) {
+                        appState.togglePin()
+                    }
+                    .help(appState.isPinned ? "Unpin notch" : "Pin notch open (⌥Space)")
                 }
-                .buttonStyle(.plain)
-                .help(appState.isPinned ? "Unpin notch" : "Pin notch open (⌥Space)")
             }
 
             Divider()
-                .overlay(Color.white.opacity(0.1))
+                .overlay(Color.white.opacity(0.09))
 
             // Active Tab Body
             Group {
@@ -699,6 +686,8 @@ struct NotchRootView: View {
                     SystemMonitorTabView()
                 }
             }
+            .id(appState.selectedTab)
+            .transition(.opacity)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
     }

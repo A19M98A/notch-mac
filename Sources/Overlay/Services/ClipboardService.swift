@@ -85,9 +85,10 @@ final class ClipboardService: ObservableObject {
             insertClip(initial)
         }
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.85, repeats: true) { [weak self] _ in
             self?.checkPasteboard()
         }
+        pollTimer?.tolerance = 0.25
     }
 
     deinit {
@@ -104,10 +105,13 @@ final class ClipboardService: ObservableObject {
     }
 
     private func saveToDisk() {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted]
-        if let data = try? encoder.encode(items) {
-            try? data.write(to: storageURL, options: .atomic)
+        let snapshot = items
+        let url = storageURL
+        DispatchQueue.global(qos: .utility).async {
+            let encoder = JSONEncoder()
+            if let data = try? encoder.encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
