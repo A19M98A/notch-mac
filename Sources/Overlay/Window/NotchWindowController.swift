@@ -23,6 +23,7 @@ final class NotchWindowController: NSWindowController {
     private var localMouseMonitor: Any?
     private var collapseWorkItem: DispatchWorkItem?
     private var dragExpandWorkItem: DispatchWorkItem?
+    private var hideOrderOutWorkItem: DispatchWorkItem?
     private var fullscreenPollTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var cancellables = Set<AnyCancellable>()
@@ -148,13 +149,14 @@ final class NotchWindowController: NSWindowController {
             }
             .store(in: &cancellables)
 
-        Publishers.CombineLatest3(
+        Publishers.CombineLatest4(
             appState.$prefs.map(\.hideInFullscreen).removeDuplicates(),
             appState.$isManuallyHidden.removeDuplicates(),
-            appState.$isFullscreenAppActive.removeDuplicates()
+            appState.$isFullscreenAppActive.removeDuplicates(),
+            appState.$displayState.removeDuplicates()
         )
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] _, _, _ in
+        .sink { [weak self] _, _, _, _ in
             self?.syncFullscreenPollingTimer()
             self?.syncWindowBehaviorAndVisibility()
         }
@@ -214,6 +216,11 @@ final class NotchWindowController: NSWindowController {
         }
         let isFS = detectFrontmostAppFullscreen()
         if appState.isFullscreenAppActive != isFS {
+            if isFS && appState.prefs.hideInFullscreen && appState.displayState != .idle {
+                // Entering fullscreen collapses any previously open notch so fullscreen starts completely clean
+                appState.isPinned = false
+                appState.displayState = .idle
+            }
             appState.isFullscreenAppActive = isFS
         }
     }
@@ -221,7 +228,11 @@ final class NotchWindowController: NSWindowController {
     private func detectFrontmostAppFullscreen() -> Bool {
         guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
         let bid = frontApp.bundleIdentifier ?? ""
-        if bid == Bundle.main.bundleIdentifier || bid == "com.apple.finder" || bid == "com.apple.loginwindow" {
+        // Preserve fullscreen state while NotchPulse itself is temporarily focused inside a fullscreen Space
+        if bid == Bundle.main.bundleIdentifier {
+            return appState.isFullscreenAppActive
+        }
+        if bid == "com.apple.finder" || bid == "com.apple.loginwindow" {
             return false
         }
 
@@ -272,10 +283,15 @@ final class NotchWindowController: NSWindowController {
     private func syncWindowBehaviorAndVisibility() {
         guard let window else { return }
 
-        var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        if !appState.prefs.hideInFullscreen {
-            behavior.insert(.fullScreenAuxiliary)
-        }
+        // Keep .fullScreenAuxiliary enabled so pressing Toggle Notch Panel (⌥Space) can open
+        // directly over a native macOS Fullscreen Space without switching Spaces, while
+        // orderOut(nil) keeps it 100% hidden whenever collapsed in fullscreen.
+        let behavior: NSWindow.CollectionBehavior = [
+            .canJoinAllSpaces,
+            .fullScreenAuxiliary,
+            .stationary,
+            .ignoresCycle
+        ]
         if window.collectionBehavior != behavior {
             window.collectionBehavior = behavior
         }
@@ -284,18 +300,34 @@ final class NotchWindowController: NSWindowController {
             collapseWorkItem?.cancel()
             collapseWorkItem = nil
             cancelPendingFileDragOpen()
-            if appState.displayState != .idle {
-                appState.isPinned = false
-                appState.displayState = .idle
-            }
             window.ignoresMouseEvents = true
+
             if window.isVisible {
-                window.orderOut(nil)
+                hideOrderOutWorkItem?.cancel()
+                let delay: TimeInterval = appState.isManuallyHidden ? 0.0 : 0.22
+                if delay <= 0 {
+                    window.orderOut(nil)
+                } else {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, let win = self.window else { return }
+                        self.hideOrderOutWorkItem = nil
+                        if self.appState.isOverlaySuppressed {
+                            win.orderOut(nil)
+                        }
+                    }
+                    hideOrderOutWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+                }
             }
         } else {
+            hideOrderOutWorkItem?.cancel()
+            hideOrderOutWorkItem = nil
             if !window.isVisible {
                 positionAtTopCenter()
                 window.orderFrontRegardless()
+            }
+            if appState.displayState == .expanded {
+                window.ignoresMouseEvents = false
             }
         }
     }

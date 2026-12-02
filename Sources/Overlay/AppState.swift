@@ -127,7 +127,11 @@ final class AppState: ObservableObject {
 
     var isExpanded: Bool { displayState == .expanded }
     var isOverlaySuppressed: Bool {
-        isManuallyHidden || (prefs.hideInFullscreen && isFullscreenAppActive)
+        if isManuallyHidden { return true }
+        if prefs.hideInFullscreen && isFullscreenAppActive {
+            return displayState != .expanded
+        }
+        return false
     }
 
     var visibleTabs: [NotchTab] {
