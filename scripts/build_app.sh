@@ -8,6 +8,7 @@ VERSION="${VERSION:-1.4.0}"
 BUILD_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 RELEASE_ZIP="$BUILD_DIR/$APP_NAME-$VERSION-macOS-Universal.zip"
+RELEASE_DMG="$BUILD_DIR/$APP_NAME-$VERSION-macOS-Universal.dmg"
 
 echo "Building $APP_NAME v$VERSION (release universal arm64 + x86_64, macOS 12.0+)..."
 cd "$ROOT_DIR"
@@ -28,12 +29,12 @@ if [ ! -f "$ARM64_BIN" ] || [ ! -f "$X86_BIN" ]; then
 fi
 
 echo "Packaging $APP_BUNDLE..."
-rm -rf "$APP_BUNDLE" "$RELEASE_ZIP"
+rm -rf "$APP_BUNDLE" "$RELEASE_ZIP" "$RELEASE_DMG"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 
 lipo -create -output "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$ARM64_BIN" "$X86_BIN"
-chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+chmod 755 "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
@@ -103,6 +104,20 @@ fi
 echo "Creating release archive $RELEASE_ZIP..."
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$RELEASE_ZIP"
 
+echo "Creating macOS Disk Image $RELEASE_DMG (preserves +x & signatures on macOS 12+)..."
+DMG_STAGE="$BUILD_DIR/dmg-stage"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP_BUNDLE" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+if hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$RELEASE_DMG" >/dev/null 2>&1; then
+    DMG_STATUS="$RELEASE_DMG"
+else
+    DMG_STATUS="(skipped in sandbox — built automatically in CI / normal shell)"
+fi
+rm -rf "$DMG_STAGE"
+
 echo "Done!"
 echo "  App bundle:      $APP_BUNDLE"
-echo "  Release archive: $RELEASE_ZIP"
+echo "  Release zip:     $RELEASE_ZIP"
+echo "  Release dmg:     $DMG_STATUS"

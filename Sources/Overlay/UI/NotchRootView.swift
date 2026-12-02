@@ -10,7 +10,6 @@ struct NotchRootView: View {
     @EnvironmentObject var vpnService: VPNService
     @EnvironmentObject var networkMonitor: NetworkMonitorService
     @EnvironmentObject var timerService: TimerService
-    @EnvironmentObject var terminalService: TerminalService
     @EnvironmentObject var systemMonitor: SystemMonitorService
 
     @State private var alarmPulse: Bool = false
@@ -401,19 +400,13 @@ struct NotchRootView: View {
                     .frame(width: 5, height: 5)
             }
 
-            if !terminalService.tabs.isEmpty {
-                Circle()
-                    .fill(Color.indigo)
-                    .frame(width: 5, height: 5)
-            }
-
             if timerService.isActiveInNotch {
                 Circle()
                     .fill(Color.orange)
                     .frame(width: 5, height: 5)
             }
 
-            if !(appState.prefs.showVPNDotInIdle && vpnService.liveStatus.connected) && !mediaService.track.isPlaying && !timerService.isActiveInNotch && !pairPlay.isActive && !virtualMic.isActive && terminalService.tabs.isEmpty {
+            if !(appState.prefs.showVPNDotInIdle && vpnService.liveStatus.connected) && !mediaService.track.isPlaying && !timerService.isActiveInNotch && !pairPlay.isActive && !virtualMic.isActive {
                 Capsule()
                     .fill(Color.white.opacity(0.28))
                     .frame(width: 24, height: 3)
@@ -625,18 +618,6 @@ struct NotchRootView: View {
                         SystemHUDWindowController.toggle(appState: appState)
                     }
                     .help(systemMonitor.prefs.hudEnabled ? "Hide Top-Right System HUD" : "Show Top-Right System HUD (FPS / CPU / GPU)")
-
-                    NotchIconCircleButton(
-                        symbol: "terminal.fill",
-                        activeColor: terminalService.isWindowVisible ? .cyan : .green,
-                        isActive: terminalService.isWindowVisible || !terminalService.tabs.isEmpty,
-                        iconSize: 10
-                    ) {
-                        appState.isPinned = false
-                        appState.setDisplayState(.idle)
-                        TerminalWindowController.toggle(appState: appState)
-                    }
-                    .help("Toggle Under-Notch Terminal (⌥T) — sessions stay alive")
 
                     NotchIconCircleButton(
                         symbol: "gearshape.fill",

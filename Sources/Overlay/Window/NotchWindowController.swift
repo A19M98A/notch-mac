@@ -68,7 +68,6 @@ final class NotchWindowController: NSWindowController {
             .environmentObject(appState.networkMonitor)
             .environmentObject(appState.timerService)
             .environmentObject(appState.clipboardService)
-            .environmentObject(appState.terminalService)
             .environmentObject(appState.systemMonitor)
 
         let hostingView = NSHostingView(rootView: rootView)

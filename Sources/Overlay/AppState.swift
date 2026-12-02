@@ -126,7 +126,6 @@ final class AppState: ObservableObject {
     let timerService = TimerService()
     let clipboardService = ClipboardService()
     let updateService = UpdateService()
-    let terminalService = TerminalService()
     let systemMonitor = SystemMonitorService()
 
     private var cancellables = Set<AnyCancellable>()
@@ -264,7 +263,7 @@ final class AppState: ObservableObject {
         if let decoded = try? JSONDecoder().decode(NotchPreferences.self, from: data) {
             prefs = decoded
             var parsed = Set(decoded.enabledTabs.compactMap { NotchTab(rawValue: $0) })
-            // Automatically enable newly added tabs (like Monitor) if upgrading from an older settings.json
+            // Automatically enable newly added Monitor tab if upgrading from an older settings.json
             if !decoded.enabledTabs.contains(NotchTab.monitor.rawValue) {
                 parsed.insert(.monitor)
             }

@@ -418,8 +418,8 @@ final class UpdateService: NSObject, ObservableObject {
         // so macOS preserves Accessibility, System Audio, Microphone, and Full Disk Access permissions!
         let usePersistentSign = Self.checkKeychainHasIdentity(Self.localSigningIdentity)
         let signStep = usePersistentSign
-            ? "/usr/bin/codesign --force --deep --sign \"\(Self.localSigningIdentity)\" \"$DST\" 2>/dev/null || true"
-            : "# ad-hoc signature kept"
+            ? "/usr/bin/codesign --force --deep --sign \"\(Self.localSigningIdentity)\" \"$DST\" 2>/dev/null || /usr/bin/codesign --force --deep --sign - \"$DST\" 2>/dev/null || true"
+            : "/usr/bin/codesign --force --deep --sign - \"$DST\" 2>/dev/null || true"
 
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let scriptPath = workDir.appendingPathComponent("apply_update.sh").path
@@ -450,7 +450,11 @@ final class UpdateService: NSObject, ObservableObject {
             exit 1
         fi
 
+        # Guarantee executable bit, clear quarantine, and refresh signature for macOS 12+ launchd
+        chmod -R +x "$DST/Contents/MacOS" 2>/dev/null || true
+        /usr/bin/xattr -cr "$DST" 2>/dev/null || true
         \(signStep)
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DST" 2>/dev/null || true
         rm -rf "$WORK"
         open -n "$DST"
         """

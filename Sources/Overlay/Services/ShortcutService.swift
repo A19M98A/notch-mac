@@ -6,7 +6,6 @@ import Combine
 
 enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
     case toggleNotch
-    case toggleTerminal
     case toggleSystemHUD
     case togglePin
     case tabMedia
@@ -31,7 +30,6 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
     var title: String {
         switch self {
         case .toggleNotch: return "Toggle Notch Panel"
-        case .toggleTerminal: return "Toggle Terminal Panel"
         case .toggleSystemHUD: return "Toggle Top-Right System HUD"
         case .togglePin: return "Pin / Unpin Notch"
         case .tabMedia: return "Media Tab"
@@ -51,7 +49,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
 
     var category: String {
         switch self {
-        case .toggleNotch, .toggleTerminal, .toggleSystemHUD, .togglePin:
+        case .toggleNotch, .toggleSystemHUD, .togglePin:
             return "Main Controls"
         case .tabMedia, .tabMixer, .tabOutput, .tabMic, .tabVPN, .tabTimer, .tabClipboard, .tabNotifications, .tabMonitor:
             return "Notch Tabs"
@@ -63,7 +61,6 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
     var sfSymbol: String {
         switch self {
         case .toggleNotch: return "menubar.rectangle"
-        case .toggleTerminal: return "terminal.fill"
         case .toggleSystemHUD: return "pip.fill"
         case .togglePin: return "pin.fill"
         case .tabMedia: return NotchTab.media.sfSymbol
@@ -100,8 +97,6 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .toggleNotch:
             return KeyShortcut(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(optionKey))
-        case .toggleTerminal:
-            return KeyShortcut(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: UInt32(optionKey))
         default:
             return nil
         }

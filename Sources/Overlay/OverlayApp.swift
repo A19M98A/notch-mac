@@ -71,7 +71,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Toggle NotchPulse (⌥Space)", action: #selector(toggleNotch), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Toggle Terminal Panel (⌥T)", action: #selector(toggleTerminal), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Toggle Top-Right System HUD", action: #selector(toggleSystemHUD), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Pin / Unpin Notch", action: #selector(togglePin), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
@@ -86,10 +85,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleNotch() {
         appState.toggleFromHotkey()
-    }
-
-    @objc private func toggleTerminal() {
-        TerminalWindowController.toggle(appState: appState)
     }
 
     @objc private func toggleSystemHUD() {
@@ -141,8 +136,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch action {
         case .toggleNotch:
             appState.toggleFromHotkey()
-        case .toggleTerminal:
-            TerminalWindowController.toggle(appState: appState)
         case .toggleSystemHUD:
             SystemHUDWindowController.toggle(appState: appState)
         case .togglePin:
