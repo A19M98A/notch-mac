@@ -1,15 +1,17 @@
 import Foundation
 import CoreFoundation
 
-/// Manages 100% Zero-Flash macOS System Notification Suppression by safely and reversibly
-/// setting per-app & system-center Alert Styles (`Banners` / `Alerts` -> `None`, while keeping
-/// `Show in Notification Center` ON) inside `com.apple.ncprefs`, backed up in `~/.config/overlay/ncprefs_backup.json`.
+/// Manages reversible Zero-Flash macOS banner suppression by switching regular app Alert Styles
+/// (`Banners` / `Alerts` -> `None`, keeping `Show in Notification Center` ON) inside `com.apple.ncprefs`,
+/// while strictly preserving all OS security, permission, authentication, AirDrop, Bluetooth pairing,
+/// and interactive system alerts untouched.
 ///
-/// Safety invariant:
-/// - Never clears `ncprefs` banner bits unless `canReadNotificationDB` (Full Disk Access) is verified,
-///   guaranteeing notifications are never lost.
-/// - Preserves every app's exact original `flags` bitmask so disabling Notch-Only Mode (or clicking Restore)
-///   returns macOS Notification Settings to their exact prior state.
+/// Key macOS reliability details:
+/// - Never silences protected OS/permission entries (`NotificationClassifier.isProtectedSystemBundleID`).
+/// - Self-heals on startup if an earlier build previously silenced any protected system entry.
+/// - Uses `killall -9 usernoted` after `CFPreferencesAppSynchronize` so `usernoted` cannot flush
+///   stale in-memory preferences back over `cfprefsd` on `SIGTERM`.
+/// - Notifies `onDaemonsReloaded` so `NotificationService` immediately re-attaches its WAL watcher.
 final class SystemBannerSilencer {
 
     enum SuppressionStatus: Equatable {
@@ -36,11 +38,11 @@ final class SystemBannerSilencer {
             case .disabled:
                 return "macOS top-right banners are shown alongside Notch alerts."
             case .zeroFlashActive(let count):
-                return "macOS top-right popups are 100% disabled (\(count) sources routed exclusively to Notch)."
+                return "Regular banners disabled system-wide (\(count) apps). OS permission prompts stay untouched."
             case .axInterceptorOnly:
-                return "Intercepting banners via Accessibility. Grant Full Disk Access for 100% zero-flash suppression."
+                return "Dismissing regular banners via Accessibility. Grant Full Disk Access for zero-flash hiding."
             case .awaitingPermissions:
-                return "Grant Full Disk Access or Accessibility so NotchPulse can hide macOS system popups."
+                return "Grant Full Disk Access or Accessibility so NotchPulse can hide macOS banners."
             }
         }
 
@@ -55,6 +57,8 @@ final class SystemBannerSilencer {
     private static let alertStyleMask: Int64 = (1 << 3) | (1 << 4)
     /// Bit 0 (1) = Hide from Notification Center. Clearing bit 0 ensures `usernoted` still writes to `db2/db`.
     private static let hideFromNCBit: Int64 = (1 << 0)
+
+    var onDaemonsReloaded: (() -> Void)?
 
     private let queue = DispatchQueue(label: "com.amin.notchpulse.bannersilencer", qos: .utility)
     private let backupURL: URL
@@ -78,8 +82,16 @@ final class SystemBannerSilencer {
         loadBackup()?.count ?? 0
     }
 
-    /// Applies zero-flash banner suppression across all registered apps & `_SYSTEM_CENTER_` entries in `com.apple.ncprefs`.
-    /// Only restarts `usernoted` / `NotificationCenter` if at least one entry actually needed updating.
+    /// Ensures any protected macOS permission/security system centers that might have been silenced
+    /// by an earlier build are immediately restored to their original flags.
+    func restoreProtectedSystemEntriesIfNeeded() {
+        queue.async { [weak self] in
+            self?.performProtectedRestorePass()
+        }
+    }
+
+    /// Applies zero-flash banner suppression to regular notification apps in `com.apple.ncprefs`
+    /// while skipping all protected OS permission / security / interactive system centers.
     func applyZeroFlashSuppression(canReadDB: Bool, forceCheck: Bool = false, completion: ((Int) -> Void)? = nil) {
         guard canReadDB else {
             completion?(0)
@@ -87,7 +99,7 @@ final class SystemBannerSilencer {
         }
 
         let now = Date()
-        if !forceCheck && now.timeIntervalSince(lastSyncCheck) < 20 {
+        if !forceCheck && now.timeIntervalSince(lastSyncCheck) < 25 {
             completion?(backedUpCount)
             return
         }
@@ -121,11 +133,54 @@ final class SystemBannerSilencer {
 
     // MARK: - Core Plist & CFPreferences Manipulation
 
+    private func shouldSilenceBundleID(_ bundleID: String) -> Bool {
+        guard !bundleID.isEmpty, bundleID != "com.amin.NotchPulse" else { return false }
+        if NotificationClassifier.isProtectedSystemBundleID(bundleID) {
+            return false
+        }
+        return true
+    }
+
+    private func performProtectedRestorePass() {
+        guard var backup = loadBackup(), !backup.isEmpty else { return }
+        let protectedKeys = backup.keys.filter { !shouldSilenceBundleID($0) }
+        guard !protectedKeys.isEmpty else { return }
+
+        CFPreferencesAppSynchronize(Self.domain)
+        guard var apps = readAppsArray() else { return }
+
+        var changed = false
+        for i in apps.indices {
+            guard let bundleID = apps[i]["bundle-id"] as? String,
+                  !shouldSilenceBundleID(bundleID),
+                  let orig = backup[bundleID] else {
+                continue
+            }
+            apps[i]["flags"] = NSNumber(value: orig)
+            backup.removeValue(forKey: bundleID)
+            changed = true
+        }
+
+        for k in protectedKeys {
+            backup.removeValue(forKey: k)
+        }
+
+        if backup.isEmpty {
+            try? FileManager.default.removeItem(at: backupURL)
+        } else {
+            saveBackup(backup)
+        }
+
+        if changed && writeAppsArray(apps) {
+            reloadNotificationDaemons()
+        }
+    }
+
     private func performSilencePass() -> Int {
         CFPreferencesAppSynchronize(Self.domain)
 
         guard var apps = readAppsArray() else {
-            return backedUpCount
+            return 0
         }
 
         var backup = loadBackup() ?? [:]
@@ -133,9 +188,17 @@ final class SystemBannerSilencer {
 
         for i in apps.indices {
             guard let bundleID = apps[i]["bundle-id"] as? String,
-                  !bundleID.isEmpty,
-                  bundleID != "com.amin.NotchPulse",
                   let flagsNum = apps[i]["flags"] as? NSNumber else {
+                continue
+            }
+
+            // Self-heal: if a protected system/permission entry was backed up earlier, restore it now
+            if !shouldSilenceBundleID(bundleID) {
+                if let orig = backup[bundleID] {
+                    apps[i]["flags"] = NSNumber(value: orig)
+                    backup.removeValue(forKey: bundleID)
+                    modifiedCount += 1
+                }
                 continue
             }
 
@@ -156,6 +219,8 @@ final class SystemBannerSilencer {
             saveBackup(backup)
             if writeAppsArray(apps) {
                 reloadNotificationDaemons()
+            } else {
+                return 0
             }
         }
 
@@ -200,12 +265,12 @@ final class SystemBannerSilencer {
     }
 
     private func readAppsArray() -> [[String: Any]]? {
-        if let cfVal = CFPreferencesCopyAppValue("apps" as CFString, Self.domain) as? [[String: Any]] {
+        if let cfVal = CFPreferencesCopyAppValue("apps" as CFString, Self.domain) as? [[String: Any]], !cfVal.isEmpty {
             return cfVal
         }
         guard let data = try? Data(contentsOf: ncprefsURL),
               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-              let apps = plist["apps"] as? [[String: Any]] else {
+              let apps = plist["apps"] as? [[String: Any]], !apps.isEmpty else {
             return nil
         }
         return apps
@@ -213,36 +278,43 @@ final class SystemBannerSilencer {
 
     private func writeAppsArray(_ apps: [[String: Any]]) -> Bool {
         CFPreferencesSetAppValue("apps" as CFString, apps as CFPropertyList, Self.domain)
-        if CFPreferencesAppSynchronize(Self.domain) {
-            return true
-        }
+        let synced = CFPreferencesAppSynchronize(Self.domain)
 
-        // Fallback: direct plist update if CFPreferences synchronize fails
-        guard let existingData = try? Data(contentsOf: ncprefsURL),
-              var root = try? PropertyListSerialization.propertyList(from: existingData, options: [.mutableContainers], format: nil) as? [String: Any] else {
-            return false
+        // Also persist directly if CFPreferences sync did not succeed
+        if !synced {
+            guard let existingData = try? Data(contentsOf: ncprefsURL),
+                  var root = try? PropertyListSerialization.propertyList(from: existingData, options: [.mutableContainers], format: nil) as? [String: Any] else {
+                return false
+            }
+            root["apps"] = apps
+            guard let outData = try? PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0) else {
+                return false
+            }
+            do {
+                try outData.write(to: ncprefsURL, options: .atomic)
+            } catch {
+                return false
+            }
         }
-        root["apps"] = apps
-        guard let outData = try? PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0) else {
-            return false
-        }
-        do {
-            try outData.write(to: ncprefsURL, options: .atomic)
-            return true
-        } catch {
-            return false
-        }
+        return true
     }
 
+    /// Force-reloads `usernoted` (`-9`) so it cannot flush stale in-memory preferences over `cfprefsd` on exit,
+    /// then reloads `NotificationCenter` and notifies `NotificationService` to re-attach its WAL watcher.
     private func reloadNotificationDaemons() {
         for procName in ["usernoted", "NotificationCenter"] {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-            p.arguments = [procName]
+            p.arguments = ["-9", procName]
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             try? p.run()
             p.waitUntilExit()
+        }
+
+        // Let launchd respawn usernoted + NotificationCenter, then re-attach watchers
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+            self?.onDaemonsReloaded?()
         }
     }
 

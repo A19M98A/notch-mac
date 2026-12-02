@@ -9,6 +9,13 @@ final class NotchPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Ensures SwiftUI buttons inside a non-activating borderless NSPanel respond on the very first click.
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
 final class NotchWindowController: NSWindowController {
     private let appState: AppState
     private var globalMouseMonitor: Any?
@@ -70,7 +77,7 @@ final class NotchWindowController: NSWindowController {
             .environmentObject(appState.clipboardService)
             .environmentObject(appState.systemMonitor)
 
-        let hostingView = NSHostingView(rootView: rootView)
+        let hostingView = FirstMouseHostingView(rootView: rootView)
         hostingView.frame = NSRect(x: 0, y: 0, width: Self.windowWidth, height: Self.windowHeight)
         panel.contentView = hostingView
 
@@ -127,7 +134,7 @@ final class NotchWindowController: NSWindowController {
                 if replying {
                     window.ignoresMouseEvents = false
                     NSApp.activate(ignoringOtherApps: true)
-                    window.makeKey()
+                    window.makeKeyAndOrderFront(nil)
                 }
             }
             .store(in: &cancellables)
@@ -137,7 +144,7 @@ final class NotchWindowController: NSWindowController {
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
             self?.handleMouseEvent(event)
         }
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
             self?.handleMouseEvent(event)
             return event
         }
@@ -242,18 +249,24 @@ final class NotchWindowController: NSWindowController {
         let hasTimerAlarm = appState.timerService.isAlarmRinging && state != .expanded
         let activePopup = appState.notificationService.activePopup
         let hasNotifPopup = (activePopup != nil || hasTimerAlarm) && state != .expanded
+        let topBarH: CGFloat = (state == .peek || appState.showVolumeHUD)
+            ? Self.peekHeight
+            : CGFloat(appState.prefs.idleHeight)
+
         let activeW: CGFloat
         let activeH: CGFloat
+        let popupBodyH: CGFloat
         if hasNotifPopup {
             let isCompact = !hasTimerAlarm &&
                 !appState.notificationService.isReplying &&
                 ((activePopup?.isCompactToast == true) || appState.notificationService.alertStyle == .compactPill) &&
                 activePopup?.verificationCode == nil &&
                 (activePopup?.customActions.isEmpty ?? true)
-            activeW = 406
-            let popupBodyH: CGFloat = appState.notificationService.isReplying ? 156 : (isCompact ? 56 : 114)
-            activeH = CGFloat(appState.prefs.idleHeight) + popupBodyH
+            activeW = 420
+            popupBodyH = appState.notificationService.isReplying ? 190 : (isCompact ? 68 : 138)
+            activeH = topBarH + popupBodyH
         } else {
+            popupBodyH = 0
             switch state {
             case .idle:
                 activeW = Self.idleWidth + 28
@@ -281,14 +294,15 @@ final class NotchWindowController: NSWindowController {
             window.ignoresMouseEvents = !inside
         }
 
-        // Track hover over the under-notch notification popup to pause/resume its 3-second auto-dismiss
+        // Track hover over the under-notch notification popup to pause/resume auto-dismiss
+        // and keep the card rock-steady (preventing .idle -> .peek jumps while interacting with the popup)
         if hasNotifPopup {
-            let popupTopY = frame.maxY - CGFloat(appState.prefs.idleHeight) - 6
+            let popupTopY = frame.maxY - topBarH - 2
             let popupRect = NSRect(
-                x: frame.midX - 200,
+                x: frame.midX - 210,
                 y: frame.maxY - activeH,
-                width: 400,
-                height: max(60, activeH - CGFloat(appState.prefs.idleHeight))
+                width: 420,
+                height: popupBodyH + 4
             )
             let insidePopup = popupRect.contains(mouseLocation) && mouseLocation.y <= popupTopY
             appState.notificationService.setHovering(insidePopup)
@@ -298,7 +312,7 @@ final class NotchWindowController: NSWindowController {
                 return
             }
             if insidePopup {
-                return // Don't auto-expand to peek while interacting with the notification popup
+                return
             }
         }
 

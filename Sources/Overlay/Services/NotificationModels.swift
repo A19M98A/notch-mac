@@ -353,6 +353,125 @@ enum NotificationClassifier {
         return nil
     }
 
+    static func isProtectedSystemBundleID(_ bundleID: String) -> Bool {
+        let lower = bundleID.lowercased()
+        if lower.isEmpty { return false }
+
+        // Never silence or auto-dismiss interactive OS security, privacy, permission,
+        // authentication, AirDrop, or hardware authorization dialogs.
+        let protectedSubstrings = [
+            "usernotificationcenter",
+            "askpermission",
+            "security",
+            "keychain",
+            "localauthentication",
+            "passkey",
+            "tcc",
+            "privacy",
+            "auth",
+            "airdrop",
+            "sharingd",
+            "bluetooth",
+            "corebluetooth",
+            "diskarbitration",
+            "usb",
+            "managedclient",
+            "mdm",
+            "firewall",
+            "socketfilter",
+            "endpointsecurity",
+            "findmy",
+            "corelocation",
+            "followupd",
+            "akd",
+            "appleid",
+            "accountsd",
+            "facetime",
+            "callservicesd"
+        ]
+        return protectedSubstrings.contains(where: { lower.contains($0) })
+    }
+
+    static func isProtectedPermissionAlert(
+        bundleID: String,
+        appName: String,
+        title: String,
+        body: String,
+        actionTitles: [String]
+    ) -> Bool {
+        if isProtectedSystemBundleID(bundleID) {
+            return true
+        }
+
+        let actionsLower = actionTitles.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let interactiveDecisionWords = [
+            "allow", "don't allow", "dont allow", "always allow", "allow once",
+            "approve", "deny", "accept", "decline", "trust", "don't trust",
+            "authorize", "permit", "unlock", "open system settings", "continue",
+            "pair", "connect", "restart now", "install now"
+        ]
+        if actionsLower.contains(where: { act in
+            interactiveDecisionWords.contains(where: { act == $0 || act.contains($0) })
+        }) {
+            return true
+        }
+
+        let text = "\(appName) \(title) \(body)".lowercased()
+        let permissionTextKeywords = [
+            "would like to access",
+            "would like to control",
+            "would like to record",
+            "would like to receive keystrokes",
+            "wants to access",
+            "permission",
+            "full disk access",
+            "accessibility",
+            "screen recording",
+            "input monitoring",
+            "allow accessory",
+            "airdrop",
+            "keychain",
+            "touch id",
+            "two-factor",
+            "apple id sign in requested",
+            "apple account sign in requested"
+        ]
+        return permissionTextKeywords.contains(where: { text.contains($0) })
+    }
+
+    static func systemSettingsURL(for bundleID: String, appName: String) -> URL? {
+        let hay = (bundleID + " " + appName).lowercased()
+        let urlStr: String?
+        if hay.contains("power") || hay.contains("batter") {
+            urlStr = "x-apple.systempreferences:com.apple.Battery-Settings.extension"
+        } else if hay.contains("bluetooth") || hay.contains("airpods") {
+            urlStr = "x-apple.systempreferences:com.apple.BluetoothSettings"
+        } else if hay.contains("softwareupdate") || hay.contains("update") {
+            urlStr = "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"
+        } else if hay.contains("btm") || hay.contains("background") || hay.contains("login items") {
+            urlStr = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        } else if hay.contains("storage") || hay.contains("disk") {
+            urlStr = "x-apple.systempreferences:com.apple.settings.Storage"
+        } else if hay.contains("wifi") || hay.contains("wi-fi") || hay.contains("network") {
+            urlStr = "x-apple.systempreferences:com.apple.wifi-settings-extension"
+        } else if hay.contains("timemachine") || hay.contains("backup") {
+            urlStr = "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension"
+        } else if hay.contains("screentime") {
+            urlStr = "x-apple.systempreferences:com.apple.Screen-Time-Settings.extension"
+        } else if hay.contains("focus") || hay.contains("donotdisturb") {
+            urlStr = "x-apple.systempreferences:com.apple.Focus-Settings.extension"
+        } else if hay.contains("security") || hay.contains("keychain") || hay.contains("privacy") {
+            urlStr = "x-apple.systempreferences:com.apple.preference.security"
+        } else if hay.contains("audio") || hay.contains("sound") || hay.contains("speaker") || hay.contains("headphone") {
+            urlStr = "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+        } else if hay.contains("_system_center_:") || hay.contains("system") {
+            urlStr = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        } else {
+            urlStr = nil
+        }
+        return urlStr.flatMap(URL.init(string:))
+    }
+
     static func humanizeIdentifier(_ raw: String) -> String {
         let cleaned = raw
             .replacingOccurrences(of: "notification", with: "", options: .caseInsensitive)

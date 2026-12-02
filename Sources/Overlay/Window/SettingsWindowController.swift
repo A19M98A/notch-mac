@@ -447,12 +447,24 @@ struct NotchSettingsView: View {
                     .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.045)))
 
                     if hideSystem && !notificationService.canReadNotificationDB {
-                        HStack {
-                            Text("Full Disk Access enables 100% zero-flash OS-level banner suppression.")
+                        HStack(spacing: 6) {
+                            Text("Grant Full Disk Access for zero-flash hiding. OS permission prompts are always left untouched.")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.cyan.opacity(0.9))
+                                .lineLimit(2)
                             Spacer()
-                            Button("Grant Full Disk Access") {
+                            Button("Refresh") {
+                                refreshPermissions()
+                                flashHint("Permissions refreshed")
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .buttonStyle(.plain)
+
+                            Button("Full Disk Access") {
                                 notificationService.openFullDiskAccessSettings()
                             }
                             .font(.system(size: 10, weight: .bold))
@@ -464,9 +476,10 @@ struct NotchSettingsView: View {
                         }
                     } else if notificationService.bannerSilencer.hasActiveBackup {
                         HStack {
-                            Text("Original macOS alert styles are safely backed up and restore automatically when turned off.")
+                            Text("Protected OS permission & security prompts remain untouched. Regular banners restore automatically when turned off.")
                                 .font(.system(size: 10))
-                                .foregroundStyle(.white.opacity(0.42))
+                                .foregroundStyle(.white.opacity(0.45))
+                                .lineLimit(2)
                             Spacer()
                             Button("Restore Now") {
                                 appState.updatePreferences { $0.autoDismissMacBanner = false }

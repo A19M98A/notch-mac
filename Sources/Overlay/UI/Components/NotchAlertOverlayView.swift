@@ -9,6 +9,11 @@ struct NotchAlertPopupView: View {
     @EnvironmentObject var notificationService: NotificationService
     @FocusState private var replyFieldFocused: Bool
     @State private var hairlineProgress: CGFloat = 1.0
+    @State private var localHovered: Bool = false
+
+    private var isInteracting: Bool {
+        localHovered || notificationService.isHoveringPopup
+    }
 
     private var useCompactLayout: Bool {
         !notificationService.isReplying &&
@@ -25,9 +30,15 @@ struct NotchAlertPopupView: View {
                 stackedMinimalCardView
             }
         }
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                localHovered = hovering
+            }
+            notificationService.setHovering(hovering)
+        }
         .onChange(of: notificationService.isReplying) { replying in
             if replying {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                     replyFieldFocused = true
                 }
             }
@@ -38,7 +49,7 @@ struct NotchAlertPopupView: View {
         .onChange(of: notificationService.popupProgressToken) { _ in
             restartHairlineAnimation()
         }
-        .onChange(of: notificationService.isHoveringPopup) { hovering in
+        .onChange(of: isInteracting) { hovering in
             if hovering {
                 withAnimation(.easeOut(duration: 0.15)) {
                     hairlineProgress = 1.0
@@ -50,7 +61,7 @@ struct NotchAlertPopupView: View {
     }
 
     private func restartHairlineAnimation() {
-        guard !notificationService.isHoveringPopup && !notificationService.isReplying else {
+        guard !isInteracting && !notificationService.isReplying else {
             hairlineProgress = 1.0
             return
         }
@@ -102,22 +113,24 @@ struct NotchAlertPopupView: View {
                         .padding(.vertical, 3.5)
                         .background(Capsule().fill(Color.green.opacity(0.22)))
                         .foregroundStyle(.green)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-            } else if notificationService.isHoveringPopup {
+            } else {
                 HStack(spacing: 4) {
+                    if !notificationService.popupQueue.isEmpty && !isInteracting {
+                        queueCountBadge
+                    }
                     if notif.canReply {
-                        ghostCircleButton(symbol: "arrowshape.turn.up.left.fill", tint: .cyan) {
+                        ghostCircleButton(symbol: "arrowshape.turn.up.left.fill", tint: .cyan, help: "Reply") {
                             notificationService.beginReply()
                         }
                     }
-                    ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.7)) {
+                    ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.75), help: "Dismiss") {
                         notificationService.dismissPopup(alsoDismissSystemBanner: true)
                     }
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.88)))
-            } else if !notificationService.popupQueue.isEmpty {
-                queueCountBadge
+                .opacity(isInteracting ? 1.0 : 0.45)
             }
         }
         .padding(.leading, 8)
@@ -230,7 +243,7 @@ struct NotchAlertPopupView: View {
                     .fill(.ultraThinMaterial)
                     .overlay(cardShape.fill(Color.black.opacity(min(0.90, backgroundOpacity + 0.04))))
                     .overlay(alignment: .bottomLeading) {
-                        if !notificationService.isReplying && !notificationService.isHoveringPopup {
+                        if !notificationService.isReplying && !isInteracting {
                             GeometryReader { geo in
                                 Capsule()
                                     .fill(
@@ -351,15 +364,15 @@ struct NotchAlertPopupView: View {
                     .background(Capsule().fill((isCopied ? Color.green : Color.cyan).opacity(0.20)))
                     .overlay(Capsule().stroke((isCopied ? Color.green : Color.cyan).opacity(0.45), lineWidth: 0.8))
                     .foregroundStyle(isCopied ? .green : .cyan)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .help("Copy verification code \(otp)")
 
-                if notificationService.isHoveringPopup {
-                    ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.65)) {
-                        notificationService.dismissPopup(alsoDismissSystemBanner: true)
-                    }
+                ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.65), help: "Dismiss") {
+                    notificationService.dismissPopup(alsoDismissSystemBanner: true)
                 }
+                .opacity(isInteracting ? 1.0 : 0.45)
             }
         } else if let url = notif.meetingURL {
             HStack(spacing: 5) {
@@ -377,14 +390,14 @@ struct NotchAlertPopupView: View {
                     .background(Capsule().fill(Color.green.opacity(0.22)))
                     .overlay(Capsule().stroke(Color.green.opacity(0.45), lineWidth: 0.8))
                     .foregroundStyle(.green)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
 
-                if notificationService.isHoveringPopup {
-                    ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.65)) {
-                        notificationService.dismissPopup(alsoDismissSystemBanner: true)
-                    }
+                ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.65), help: "Dismiss") {
+                    notificationService.dismissPopup(alsoDismissSystemBanner: true)
                 }
+                .opacity(isInteracting ? 1.0 : 0.45)
             }
         } else if !notif.customActions.isEmpty {
             HStack(spacing: 5) {
@@ -404,36 +417,33 @@ struct NotchAlertPopupView: View {
                                 Capsule().stroke(act.isProminent ? notif.accentColor.opacity(0.42) : Color.white.opacity(0.12), lineWidth: 0.75)
                             )
                             .foregroundStyle(act.isProminent ? notif.accentColor : .white.opacity(0.88))
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
 
-                if notificationService.isHoveringPopup {
-                    ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.65)) {
-                        notificationService.dismissPopup(alsoDismissSystemBanner: true)
-                    }
+                ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.65), help: "Dismiss") {
+                    notificationService.dismissPopup(alsoDismissSystemBanner: true)
                 }
+                .opacity(isInteracting ? 1.0 : 0.45)
             }
-        } else if notificationService.isHoveringPopup {
+        } else {
             HStack(spacing: 5) {
                 if notif.canReply && !notificationService.isReplying {
                     ghostCircleButton(symbol: "arrowshape.turn.up.left.fill", tint: .cyan, help: "Reply") {
                         notificationService.beginReply()
                     }
                 }
-                ghostCircleButton(symbol: "checkmark", tint: .green, help: "Mark as Read") {
-                    notificationService.markAsRead(notif)
+                if isInteracting {
+                    ghostCircleButton(symbol: "checkmark", tint: .green, help: "Mark as Read") {
+                        notificationService.markAsRead(notif)
+                    }
                 }
-                ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.65), help: "Dismiss") {
+                ghostCircleButton(symbol: "xmark", tint: .white.opacity(0.68), help: "Dismiss") {
                     notificationService.dismissPopup(alsoDismissSystemBanner: true)
                 }
             }
-            .transition(.opacity.combined(with: .scale(scale: 0.92)))
-        } else if notif.canReply && !notificationService.isReplying {
-            // Subtle single minimal reply affordance when unhovered on chat messages
-            ghostCircleButton(symbol: "arrowshape.turn.up.left", tint: .white.opacity(0.45), help: "Reply") {
-                notificationService.beginReply()
-            }
+            .opacity(isInteracting ? 1.0 : 0.55)
         }
     }
 
@@ -442,9 +452,10 @@ struct NotchAlertPopupView: View {
             Image(systemName: symbol)
                 .font(.system(size: 9.5, weight: .bold))
                 .foregroundStyle(tint)
-                .frame(width: 23, height: 23)
+                .frame(width: 24, height: 24)
                 .background(Circle().fill(Color.white.opacity(0.08)))
-                .overlay(Circle().stroke(Color.white.opacity(0.10), lineWidth: 0.75))
+                .overlay(Circle().stroke(Color.white.opacity(0.11), lineWidth: 0.75))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .help(help)

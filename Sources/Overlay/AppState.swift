@@ -198,6 +198,28 @@ final class AppState: ObservableObject {
     }
 
     private func installUnifiedAlertBridges() {
+        notificationService.onOpenInternalAlert = { [weak self] notif in
+            guard let self else { return }
+            let key = notif.dedupeKey.lowercased()
+            if key.contains("vpn") {
+                self.selectedTab = .vpn
+                self.isPinned = true
+                self.setDisplayState(.expanded)
+            } else if key.contains("pairplay") {
+                PairPlayWindowController.show(appState: self, initialSection: .multiOutput)
+            } else if key.contains("vmic") {
+                self.selectedTab = .mic
+                self.isPinned = true
+                self.setDisplayState(.expanded)
+            } else if key.contains("update") {
+                SettingsWindowController.show(appState: self)
+            } else {
+                self.selectedTab = .notifications
+                self.isPinned = true
+                self.setDisplayState(.expanded)
+            }
+        }
+
         // Settle initial hardware & service baselines after 2.2s so launch checks never produce startup toast noise
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
             guard let self else { return }

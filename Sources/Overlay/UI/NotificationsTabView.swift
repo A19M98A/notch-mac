@@ -5,6 +5,9 @@ struct NotificationsTabView: View {
     @EnvironmentObject var appState: AppState
 
     @State private var selectedFilter: AlertFilter = .all
+    @State private var nextTestIndex: Int = 0
+
+    private let testCycle: [AlertKind] = [.message, .verification, .system, .appAlert]
 
     private var filteredNotifications: [CapturedNotification] {
         notificationService.recentNotifications.filter { selectedFilter.matches($0) }
@@ -107,24 +110,23 @@ struct NotificationsTabView: View {
             .buttonStyle(.plain)
             .help(appState.prefs.quietCollectNotifications ? "Quiet Mode ON (silently collecting alerts)" : "Enable Quiet Mode (pause popups)")
 
-            // Preview / Test Menu
-            Menu {
-                Button("Test Chat Message") { previewAlert(.message) }
-                Button("Test 2FA Verification Code") { previewAlert(.verification) }
-                Button("Test macOS System Alert") { previewAlert(.system) }
-                Button("Test Meeting Event") { previewAlert(.call) }
-                Button("Test Application Alert") { previewAlert(.appAlert) }
+            // Direct 1-Click Test Button (avoids popup Menu escaping borderless notch hit area)
+            Button {
+                let kind = testCycle[nextTestIndex % testCycle.count]
+                nextTestIndex += 1
+                previewAlert(kind)
             } label: {
                 Text("Test")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .padding(.horizontal, 8)
+                    .foregroundStyle(.white.opacity(0.82))
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.white.opacity(0.07)))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.09), lineWidth: 0.75))
+                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.11), lineWidth: 0.75))
+                    .contentShape(Capsule())
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            .buttonStyle(.plain)
+            .help("Preview alert under notch (cycles Chat, 2FA Code, System, App Alert)")
 
             if !notificationService.recentNotifications.isEmpty {
                 Button {
@@ -145,8 +147,21 @@ struct NotificationsTabView: View {
 
     private var systemSuppressionButton: some View {
         let on = appState.prefs.autoDismissMacBanner
-        let zeroFlash = notificationService.suppressionStatus.isFullySuppressed
-        let accent: Color = !on ? .white : (zeroFlash ? .green : .cyan)
+        let status = notificationService.suppressionStatus
+        let accent: Color = {
+            if !on { return .white }
+            switch status {
+            case .zeroFlashActive: return .green
+            case .axInterceptorOnly: return .cyan
+            case .awaitingPermissions: return .orange
+            case .disabled: return .white
+            }
+        }()
+        let title: String = {
+            if !on { return "System On" }
+            if status == .awaitingPermissions { return "Hide: Setup" }
+            return "Hide System"
+        }()
 
         return Button {
             let next = !appState.prefs.autoDismissMacBanner
@@ -155,7 +170,7 @@ struct NotificationsTabView: View {
             HStack(spacing: 4.5) {
                 Image(systemName: on ? "bell.slash.fill" : "bell")
                     .font(.system(size: 9.5, weight: .semibold))
-                Text(on ? "Hide System" : "System On")
+                Text(title)
                     .font(.system(size: 10, weight: .semibold))
             }
             .padding(.horizontal, 9)
@@ -163,9 +178,10 @@ struct NotificationsTabView: View {
             .background(Capsule().fill(on ? accent.opacity(0.16) : Color.white.opacity(0.06)))
             .overlay(Capsule().stroke(on ? accent.opacity(0.40) : Color.white.opacity(0.09), lineWidth: 0.75))
             .foregroundStyle(on ? accent : .white.opacity(0.58))
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(notificationService.suppressionStatus.detailDescription)
+        .help(status.detailDescription)
     }
 
     private var zeroFlashPermissionStrip: some View {
