@@ -42,6 +42,7 @@ struct NotchTabPillButton: View {
     let title: String
     let symbol: String
     let isSelected: Bool
+    var showBadgeDot: Bool = false
     let action: () -> Void
 
     @State private var isHovered: Bool = false
@@ -55,6 +56,11 @@ struct NotchTabPillButton: View {
                     .font(.system(size: 10.5, weight: isSelected ? .bold : .semibold))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
+                if showBadgeDot && !isSelected {
+                    Circle()
+                        .fill(Color.cyan)
+                        .frame(width: 4.5, height: 4.5)
+                }
             }
             .padding(.horizontal, 7.5)
             .padding(.vertical, 5)

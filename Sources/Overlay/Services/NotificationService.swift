@@ -2,116 +2,478 @@ import Foundation
 import AppKit
 import ApplicationServices
 import AVFoundation
+import IOKit.ps
 import SQLite3
 import Combine
 
-struct CapturedNotification: Identifiable, Equatable {
-    let id: UUID
-    let dedupeKey: String
-    let appName: String
-    let bundleID: String
-    let appIcon: NSImage?
-    let title: String
-    let subtitle: String
-    let body: String
-    let date: Date
-    let isTest: Bool
-
-    static func == (lhs: CapturedNotification, rhs: CapturedNotification) -> Bool {
-        lhs.id == rhs.id && lhs.dedupeKey == rhs.dedupeKey
-    }
-}
-
-/// Instant macOS notification capture & Notch-Only banner suppressor:
-/// 1. Real-time `AXObserver` attached to `com.apple.notificationcenterui` (< 2 ms reaction when a banner spawns)
-/// 2. Instant off-screen window teleport + deep SwiftUI custom-action `Close` dismissal when `autoDismissMacBanner` (Notch-Only Mode) is ON
-/// 3. Event-driven `kqueue` file watcher (`db-wal` + `db`) + `PRAGMA read_uncommitted = 1` SQLite reader for zero-delay DND capture
+/// Unified Notification, System Event & Application Alert Engine for NotchPulse:
+/// 1. 100% Zero-Flash System Banner Silencer (`com.apple.ncprefs` reversible override when Full Disk Access is granted)
+/// 2. Dual-process `< 2 ms` `AXObserver` (`NotificationCenter` + `UserNotificationCenter`) for instant interception & live actions
+/// 3. `0 ms` event-driven `kqueue` SQLite WAL reader (`PRAGMA read_uncommitted = 1`) with full plist / NSKeyedArchiver / system catalog decoding
+/// 4. Native macOS Hardware & OS observers (Battery/Charger, External Drives, Thermal state) + Internal App Alert bus
 final class NotificationService: ObservableObject {
     @Published var activePopup: CapturedNotification? = nil
+    @Published var popupQueue: [CapturedNotification] = []
     @Published var recentNotifications: [CapturedNotification] = []
     @Published var isReplying: Bool = false
     @Published var replyText: String = ""
     @Published var isHoveringPopup: Bool = false
     @Published var canReadNotificationDB: Bool = false
     @Published var isAccessibilityTrusted: Bool = AXIsProcessTrusted()
+    @Published var suppressionStatus: SystemBannerSilencer.SuppressionStatus = .axInterceptorOnly
+    @Published var mutedBundleIDs: Set<String> = []
+    @Published var copiedNotificationID: UUID? = nil
+    @Published var popupProgressToken: UUID = UUID()
+    @Published var activePopupDuration: TimeInterval = 3.8
 
+    // Preferences synced from AppState
     var enabled: Bool = true
-    var popupDuration: TimeInterval = 3.0
-    /// "Notch-Only Mode": when true, completely suppresses macOS's top-right system notification popup
-    /// and displays notifications exclusively under the Notch.
+    var quietCollectMode: Bool = false
+    var alertStyle: NotchAlertStyle = .minimalCard
+    var alertSound: NotchAlertSound = .glassChime
+    var popupDuration: TimeInterval = 3.8
+    var detectVerificationCodes: Bool = true
+    var coverChatAndApps: Bool = true
+    var coverSystemNotifications: Bool = true
+    var coverHardwareAlerts: Bool = true
+    var coverInternalAppAlerts: Bool = true
+
+    /// When true, completely hides macOS top-right system notifications (using Zero-Flash `ncprefs` override
+    /// when DB access is available + real-time AX banner dismissal). Restores macOS banners automatically when turned off.
     var autoDismissMacBanner: Bool = true {
         didSet {
+            guard oldValue != autoDismissMacBanner else { return }
+            syncSystemSuppressionEngine(force: true)
             if autoDismissMacBanner {
                 handleImmediateAXEvent()
             }
         }
     }
-    var readNotificationDatabase: Bool = true
 
-    private var fastPollTimer: Timer?
+    var readNotificationDatabase: Bool = true {
+        didSet {
+            guard oldValue != readNotificationDatabase else { return }
+            syncSystemSuppressionEngine(force: true)
+        }
+    }
+
+    let bannerSilencer = SystemBannerSilencer()
+
+    private var heartbeatTimer: Timer?
     private var dismissWorkItem: DispatchWorkItem?
     private let scanQueue = DispatchQueue(label: "com.amin.notchpulse.notifscan", qos: .userInteractive)
-    private var seenTimestamps: [String: Date] = [:]
+    private var recentDedupeRecords: [(key: String, appKey: String, normText: String, date: Date, id: UUID)] = []
     private var liveBannerElements: [UUID: AXUIElement] = [:]
     private var lastDBRecID: Int64 = -1
     private var lastWALMtime: timespec = timespec(tv_sec: 0, tv_nsec: 0)
-    private let maxHistory = 30
+    private let maxHistory = 60
+    private let maxQueueSize = 5
 
-    // Real-time AXObserver for com.apple.notificationcenterui
-    private var axObserver: AXObserver?
+    // Real-time AXObservers for NotificationCenter & UserNotificationCenter
+    private var ncAXObserver: AXObserver?
     private var observedNCPID: pid_t = 0
+    private var uncAXObserver: AXObserver?
+    private var observedUNCPID: pid_t = 0
 
     // Real-time kqueue file watchers for SQLite WAL & DB
     private var walWatcher: DispatchSourceFileSystemObject?
     private var dbWatcher: DispatchSourceFileSystemObject?
     private var watchedDBPath: String?
-    private var alertSoundPlayer: AVAudioPlayer?
+
+    //Synthesized minimal audio players
+    private var glassChimePlayer: AVAudioPlayer?
+    private var softPulsePlayer: AVAudioPlayer?
+
+    // System & Hardware Observers
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var centerObservers: [NSObjectProtocol] = []
+    private var powerRunLoopSource: CFRunLoopSource?
+    private var hasInitializedPowerBaseline = false
+    private var prevIsCharging: Bool = false
+    private var prevBatteryPercent: Int = -1
+    private var alertedLowBatteryThresholds: Set<Int> = []
+    private var alertedFullCharge: Bool = false
+
+    private let mutedAppsURL: URL = {
+        let dir = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/overlay"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return URL(fileURLWithPath: "\(dir)/muted_apps.json")
+    }()
+
+    var unreadCount: Int {
+        recentNotifications.filter { !$0.isRead }.count
+    }
 
     init() {
+        loadMutedApps()
         checkDatabaseAccess()
         setupRealtimeWatchers()
-        installWorkspaceLifecycleObservers()
+        installWorkspaceAndSystemObservers()
+        installPowerMonitor()
 
-        // Lightweight health-check (2.5s): AXObserver (<2ms) + kqueue WAL watcher (0ms) handle real-time events;
-        // this slow fallback only verifies permissions & re-attaches if NotificationCenter restarted.
-        fastPollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             self?.heartbeatTick()
         }
-        fastPollTimer?.tolerance = 0.6
+        heartbeatTimer?.tolerance = 0.6
     }
 
     deinit {
-        fastPollTimer?.invalidate()
+        heartbeatTimer?.invalidate()
         dismissWorkItem?.cancel()
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
-        teardownAXObserver()
+        for obs in centerObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let src = powerRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        }
+        teardownAXObservers()
         teardownDBWatchers()
     }
 
-    private func installWorkspaceLifecycleObservers() {
-        let nc = NSWorkspace.shared.notificationCenter
-        let launchObs = nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-               app.bundleIdentifier == "com.apple.notificationcenterui" {
-                self?.ensureAXObserverAttached()
+    /// Restores macOS default system banners if NotchPulse is explicitly quit by the user so macOS isn't left silent while NotchPulse isn't running.
+    func restoreSystemBannersBeforeQuitIfNeeded() {
+        if bannerSilencer.hasActiveBackup {
+            bannerSilencer.restoreMacOSBanners(synchronously: true)
+        }
+    }
+
+    func restoreMacOSBannersManually(completion: ((Bool) -> Void)? = nil) {
+        bannerSilencer.restoreMacOSBanners { [weak self] ok in
+            self?.refreshSuppressionStatus()
+            completion?(ok)
+        }
+    }
+
+    func syncSystemSuppressionEngine(force: Bool = false) {
+        if autoDismissMacBanner {
+            if canReadNotificationDB && readNotificationDatabase {
+                bannerSilencer.applyZeroFlashSuppression(canReadDB: true, forceCheck: force) { [weak self] count in
+                    guard let self else { return }
+                    self.suppressionStatus = .zeroFlashActive(silencedApps: max(1, count))
+                }
+            } else {
+                refreshSuppressionStatus()
+            }
+        } else {
+            if bannerSilencer.hasActiveBackup {
+                bannerSilencer.restoreMacOSBanners { [weak self] _ in
+                    self?.refreshSuppressionStatus()
+                }
+            } else {
+                refreshSuppressionStatus()
             }
         }
-        let termObs = nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-               app.bundleIdentifier == "com.apple.notificationcenterui" {
-                self?.teardownAXObserver()
+    }
+
+    func refreshSuppressionStatus() {
+        if !autoDismissMacBanner {
+            suppressionStatus = .disabled
+        } else if canReadNotificationDB && readNotificationDatabase {
+            let count = max(1, bannerSilencer.backedUpCount)
+            suppressionStatus = .zeroFlashActive(silencedApps: count)
+        } else if isAccessibilityTrusted {
+            suppressionStatus = .axInterceptorOnly
+        } else {
+            suppressionStatus = .awaitingPermissions
+        }
+    }
+
+    // MARK: - Per-App Mute Controls
+
+    func isAppMuted(bundleID: String, appName: String) -> Bool {
+        let key = muteKey(bundleID: bundleID, appName: appName)
+        return !key.isEmpty && mutedBundleIDs.contains(key)
+    }
+
+    func toggleMuteApp(bundleID: String, appName: String) {
+        let key = muteKey(bundleID: bundleID, appName: appName)
+        guard !key.isEmpty else { return }
+        if mutedBundleIDs.contains(key) {
+            mutedBundleIDs.remove(key)
+        } else {
+            mutedBundleIDs.insert(key)
+            if let cur = activePopup, muteKey(bundleID: cur.bundleID, appName: cur.appName) == key {
+                dismissPopup()
             }
         }
-        workspaceObservers = [launchObs, termObs]
+        saveMutedApps()
+    }
+
+    func unmuteApp(key: String) {
+        mutedBundleIDs.remove(key)
+        saveMutedApps()
+    }
+
+    private func muteKey(bundleID: String, appName: String) -> String {
+        let b = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !b.isEmpty { return b }
+        return appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func loadMutedApps() {
+        if let data = try? Data(contentsOf: mutedAppsURL),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            mutedBundleIDs = Set(decoded)
+        }
+    }
+
+    private func saveMutedApps() {
+        let list = Array(mutedBundleIDs).sorted()
+        if let data = try? JSONEncoder().encode(list) {
+            try? data.write(to: mutedAppsURL, options: .atomic)
+        }
+    }
+
+    // MARK: - Workspace, Hardware & OS System Event Observers
+
+    private func installWorkspaceAndSystemObservers() {
+        let wsNC = NSWorkspace.shared.notificationCenter
+
+        let launchObs = wsNC.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let bid = app.bundleIdentifier else { return }
+            if bid == "com.apple.notificationcenterui" || bid == "com.apple.UserNotificationCenter" {
+                self.ensureAXObserversAttached()
+            }
+        }
+
+        let termObs = wsNC.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let bid = app.bundleIdentifier else { return }
+            if bid == "com.apple.notificationcenterui" {
+                self.teardownNCAXObserver()
+            } else if bid == "com.apple.UserNotificationCenter" {
+                self.teardownUNCAXObserver()
+            }
+        }
+
+        let mountObs = wsNC.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, self.coverHardwareAlerts else { return }
+            guard let url = (note.userInfo?[NSWorkspace.localizedVolumeNameUserInfoKey] as? String).map({ name in
+                (note.userInfo?["NSDevicePath"] as? String).map { URL(fileURLWithPath: $0) } ?? URL(fileURLWithPath: "/Volumes/\(name)")
+            }) ?? (note.userInfo?["NSDevicePath"] as? String).map({ URL(fileURLWithPath: $0) }) else { return }
+
+            let path = url.path
+            if path.contains("dmg-stage") || path.hasPrefix("/System") || path.contains("TimeMachine") { return }
+            let vals = try? url.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeIsInternalKey, .volumeIsBrowsableKey])
+            if vals?.volumeIsInternal == true || vals?.volumeIsBrowsable == false { return }
+            let name = vals?.volumeLocalizedName ?? url.lastPathComponent
+            self.postHardwareSystemAlert(
+                title: name,
+                body: "External volume mounted",
+                sfSymbol: "externaldrive.fill.badge.checkmark",
+                severity: .success,
+                dedupeID: "mount-\(name)"
+            )
+        }
+
+        let unmountObs = wsNC.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, self.coverHardwareAlerts else { return }
+            let rawPath = (note.userInfo?["NSDevicePath"] as? String) ?? ""
+            if rawPath.isEmpty || rawPath.contains("dmg-stage") || rawPath.hasPrefix("/System") || rawPath.contains("TimeMachine") { return }
+            let name = (note.userInfo?[NSWorkspace.localizedVolumeNameUserInfoKey] as? String)
+                ?? URL(fileURLWithPath: rawPath).lastPathComponent
+            guard !name.isEmpty else { return }
+            self.postHardwareSystemAlert(
+                title: name,
+                body: "Safely ejected",
+                sfSymbol: "eject.circle.fill",
+                severity: .neutral,
+                dedupeID: "unmount-\(name)"
+            )
+        }
+
+        workspaceObservers = [launchObs, termObs, mountObs, unmountObs]
+
+        let thermalObs = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.coverHardwareAlerts else { return }
+            let state = ProcessInfo.processInfo.thermalState
+            switch state {
+            case .serious:
+                self.postHardwareSystemAlert(
+                    title: "High System Temperature",
+                    body: "Thermal load is elevated",
+                    sfSymbol: "thermometer.sun.fill",
+                    severity: .warning,
+                    dedupeID: "thermal-serious"
+                )
+            case .critical:
+                self.postHardwareSystemAlert(
+                    title: "Critical Thermal Throttling",
+                    body: "macOS reduced CPU speed to cool down",
+                    sfSymbol: "flame.fill",
+                    severity: .critical,
+                    dedupeID: "thermal-critical"
+                )
+            default:
+                break
+            }
+        }
+        centerObservers = [thermalObs]
+    }
+
+    private func installPowerMonitor() {
+        samplePowerState(emitAlerts: false)
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOPowerSourceCallbackType = { context in
+            guard let context else { return }
+            let service = Unmanaged<NotificationService>.fromOpaque(context).takeUnretainedValue()
+            DispatchQueue.main.async {
+                service.samplePowerState(emitAlerts: true)
+            }
+        }
+        if let source = IOPSNotificationCreateRunLoopSource(callback, selfPtr)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            powerRunLoopSource = source
+        }
+    }
+
+    private func samplePowerState(emitAlerts: Bool) {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef],
+              let first = list.first,
+              let desc = IOPSGetPowerSourceDescription(snapshot, first)?.takeUnretainedValue() as? [String: Any] else {
+            return
+        }
+
+        let curCap = (desc[kIOPSCurrentCapacityKey as String] as? Int) ?? -1
+        let maxCap = max(1, (desc[kIOPSMaxCapacityKey as String] as? Int) ?? 100)
+        let pct = curCap >= 0 ? Int(round(Double(curCap) / Double(maxCap) * 100.0)) : -1
+        let powerSource = (desc[kIOPSPowerSourceStateKey as String] as? String) ?? ""
+        let isAC = (powerSource == kIOPSACPowerValue)
+
+        defer {
+            prevIsCharging = isAC
+            prevBatteryPercent = pct
+            hasInitializedPowerBaseline = true
+        }
+
+        guard emitAlerts, hasInitializedPowerBaseline, coverHardwareAlerts, pct >= 0 else { return }
+
+        if isAC != prevIsCharging {
+            if isAC {
+                alertedLowBatteryThresholds.removeAll()
+                postHardwareSystemAlert(
+                    title: "Charging",
+                    body: "Power adapter connected · \(pct)%",
+                    sfSymbol: "bolt.batteryblock.fill",
+                    severity: .success,
+                    dedupeID: "power-ac-on"
+                )
+            } else {
+                alertedFullCharge = false
+                if pct <= 30 {
+                    postHardwareSystemAlert(
+                        title: "On Battery",
+                        body: "\(pct)% remaining",
+                        sfSymbol: "battery.25",
+                        severity: .warning,
+                        dedupeID: "power-ac-off"
+                    )
+                }
+            }
+            return
+        }
+
+        if isAC && pct == 100 && prevBatteryPercent < 100 && !alertedFullCharge {
+            alertedFullCharge = true
+            postHardwareSystemAlert(
+                title: "Battery Charged",
+                body: "100% · Ready to unplug",
+                sfSymbol: "battery.100.bolt",
+                severity: .success,
+                dedupeID: "power-full-100"
+            )
+        } else if !isAC {
+            for threshold in [20, 10, 5] {
+                if pct <= threshold && prevBatteryPercent > threshold && !alertedLowBatteryThresholds.contains(threshold) {
+                    alertedLowBatteryThresholds.insert(threshold)
+                    postHardwareSystemAlert(
+                        title: "Low Battery (\(pct)%)",
+                        body: threshold <= 10 ? "Connect power adapter soon" : "Battery level dropped to \(pct)%",
+                        sfSymbol: threshold <= 10 ? "battery.0" : "battery.25",
+                        severity: threshold <= 10 ? .critical : .warning,
+                        compact: false,
+                        dedupeID: "low-battery-\(threshold)"
+                    )
+                    break
+                }
+            }
+        }
+    }
+
+    // MARK: - Public Internal & Hardware Alert Posting
+
+    func postHardwareSystemAlert(
+        title: String,
+        body: String,
+        sfSymbol: String,
+        severity: AlertSeverity = .info,
+        compact: Bool = true,
+        dedupeID: String? = nil
+    ) {
+        guard coverHardwareAlerts else { return }
+        let key = dedupeID ?? NotificationClassifier.humanizeIdentifier("\(title)|\(body)")
+        let notif = CapturedNotification(
+            dedupeKey: "hw:\(key.lowercased())",
+            kind: .system,
+            severity: severity,
+            source: .systemHardware,
+            appName: "macOS",
+            bundleID: "com.apple.system.hardware",
+            appIcon: nil,
+            sfSymbol: sfSymbol,
+            title: title,
+            subtitle: "",
+            body: body,
+            isCompactToast: compact
+        )
+        enqueueOrShow(notif, playChime: severity == .warning || severity == .critical)
+    }
+
+    func postAppAlert(
+        title: String,
+        body: String,
+        sfSymbol: String,
+        severity: AlertSeverity = .info,
+        compact: Bool = true,
+        dedupeID: String? = nil,
+        actions: [NotificationActionItem] = []
+    ) {
+        guard coverInternalAppAlerts else { return }
+        let key = dedupeID ?? "\(title)|\(body)"
+        let notif = CapturedNotification(
+            dedupeKey: "app:\(key.lowercased())",
+            kind: .appAlert,
+            severity: severity,
+            source: .internalApp,
+            appName: "NotchPulse",
+            bundleID: "com.amin.NotchPulse",
+            appIcon: NSApp.applicationIconImage,
+            sfSymbol: sfSymbol,
+            title: title,
+            subtitle: "",
+            body: body,
+            isCompactToast: compact && actions.isEmpty,
+            customActions: actions
+        )
+        enqueueOrShow(notif, playChime: severity == .warning || severity == .critical)
     }
 
     // MARK: - Real-Time Watchers (0 ms AXObserver + 0 ms kqueue WAL Watcher)
 
     private func setupRealtimeWatchers() {
-        ensureAXObserverAttached()
+        ensureAXObserversAttached()
         scanQueue.async { [weak self] in
             guard let self else { return }
             if let path = self.resolveNotificationDBPath() {
@@ -125,66 +487,101 @@ final class NotificationService: ObservableObject {
         let trusted = AXIsProcessTrusted()
         if trusted != isAccessibilityTrusted {
             isAccessibilityTrusted = trusted
+            refreshSuppressionStatus()
         }
 
-        guard enabled else { return }
-
         if trusted {
-            ensureAXObserverAttached()
-        } else if observedNCPID != 0 {
-            teardownAXObserver()
+            ensureAXObserversAttached()
+        } else if observedNCPID != 0 || observedUNCPID != 0 {
+            teardownAXObservers()
         }
 
         let shouldReadDB = readNotificationDatabase
         let shouldAutoDismiss = autoDismissMacBanner
         let ncPID = trusted ? observedNCPID : 0
+        let uncPID = trusted ? observedUNCPID : 0
+
+        if shouldAutoDismiss && canReadNotificationDB && shouldReadDB {
+            bannerSilencer.applyZeroFlashSuppression(canReadDB: true, forceCheck: false) { [weak self] count in
+                guard let self else { return }
+                if self.autoDismissMacBanner {
+                    self.suppressionStatus = .zeroFlashActive(silencedApps: max(1, count))
+                }
+            }
+        }
 
         scanQueue.async { [weak self] in
             guard let self else { return }
             if shouldReadDB {
                 if let path = self.watchedDBPath ?? self.resolveNotificationDBPath() {
                     self.installDBFileWatchersIfNeeded(dbPath: path)
+                    if self.walWatcher == nil && FileManager.default.fileExists(atPath: path + "-wal") {
+                        self.walWatcher = self.makeFileWatcher(path: path + "-wal")
+                    }
                     if self.hasDBChangedOnDisk(dbPath: path) {
                         self.scanNotificationDatabaseSync(force: false)
                     }
                 }
             }
             if ncPID > 0 {
-                self.scanNotificationCenterSync(ncPID: ncPID, autoDismiss: shouldAutoDismiss)
+                self.scanNotificationCenterSync(pid: ncPID, autoDismiss: shouldAutoDismiss, isUNC: false)
+            }
+            if uncPID > 0 {
+                self.scanNotificationCenterSync(pid: uncPID, autoDismiss: shouldAutoDismiss, isUNC: true)
             }
         }
     }
 
     fileprivate func handleImmediateAXEvent() {
-        guard enabled, AXIsProcessTrusted() else { return }
-        let pid = observedNCPID
-        guard pid > 0 else { return }
+        guard AXIsProcessTrusted() else { return }
+        let ncPID = observedNCPID
+        let uncPID = observedUNCPID
         let autoDismiss = autoDismissMacBanner
 
-        scanQueue.async { [weak self] in
+        let runSweep = { [weak self] in
             guard let self else { return }
-            self.scanNotificationCenterSync(ncPID: pid, autoDismiss: autoDismiss)
+            if ncPID > 0 {
+                self.scanNotificationCenterSync(pid: ncPID, autoDismiss: autoDismiss, isUNC: false)
+            }
+            if uncPID > 0 {
+                self.scanNotificationCenterSync(pid: uncPID, autoDismiss: autoDismiss, isUNC: true)
+            }
         }
-        // Second micro-pass 22ms later in case SwiftUI populated AXStaticText nodes 1 frame after window creation
-        scanQueue.asyncAfter(deadline: .now() + 0.022) { [weak self] in
-            guard let self else { return }
-            self.scanNotificationCenterSync(ncPID: pid, autoDismiss: autoDismiss)
+
+        scanQueue.async(execute: runSweep)
+        scanQueue.asyncAfter(deadline: .now() + 0.015, execute: runSweep)
+        scanQueue.asyncAfter(deadline: .now() + 0.042, execute: runSweep)
+        scanQueue.asyncAfter(deadline: .now() + 0.095, execute: runSweep)
+    }
+
+    private func ensureAXObserversAttached() {
+        guard AXIsProcessTrusted() else { return }
+        let apps = NSWorkspace.shared.runningApplications
+
+        if let ncApp = apps.first(where: { $0.bundleIdentifier == "com.apple.notificationcenterui" }) {
+            let pid = ncApp.processIdentifier
+            if pid > 0 && pid != observedNCPID {
+                teardownNCAXObserver()
+                if let obs = createAXObserver(for: pid) {
+                    ncAXObserver = obs
+                    observedNCPID = pid
+                }
+            }
+        }
+
+        if let uncApp = apps.first(where: { $0.bundleIdentifier == "com.apple.UserNotificationCenter" }) {
+            let pid = uncApp.processIdentifier
+            if pid > 0 && pid != observedUNCPID {
+                teardownUNCAXObserver()
+                if let obs = createAXObserver(for: pid) {
+                    uncAXObserver = obs
+                    observedUNCPID = pid
+                }
+            }
         }
     }
 
-    private func ensureAXObserverAttached() {
-        guard AXIsProcessTrusted(),
-              let ncApp = NSWorkspace.shared.runningApplications.first(where: {
-                  $0.bundleIdentifier == "com.apple.notificationcenterui"
-              }) else {
-            return
-        }
-
-        let pid = ncApp.processIdentifier
-        guard pid > 0, pid != observedNCPID else { return }
-
-        teardownAXObserver()
-
+    private func createAXObserver(for pid: pid_t) -> AXObserver? {
         let callback: AXObserverCallback = { _, _, _, refcon in
             guard let refcon else { return }
             let service = Unmanaged<NotificationService>.fromOpaque(refcon).takeUnretainedValue()
@@ -193,12 +590,11 @@ final class NotificationService: ObservableObject {
 
         var obs: AXObserver?
         guard AXObserverCreate(pid, callback, &obs) == .success, let observer = obs else {
-            return
+            return nil
         }
 
         let appElem = AXUIElementCreateApplication(pid)
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-
         let notifications: [String] = [
             kAXWindowCreatedNotification as String,
             kAXCreatedNotification as String,
@@ -209,18 +605,29 @@ final class NotificationService: ObservableObject {
         for notif in notifications {
             AXObserverAddNotification(observer, appElem, notif as CFString, selfPtr)
         }
-
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-        axObserver = observer
-        observedNCPID = pid
+        return observer
     }
 
-    private func teardownAXObserver() {
-        if let obs = axObserver {
+    private func teardownNCAXObserver() {
+        if let obs = ncAXObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
-            axObserver = nil
+            ncAXObserver = nil
         }
         observedNCPID = 0
+    }
+
+    private func teardownUNCAXObserver() {
+        if let obs = uncAXObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+            uncAXObserver = nil
+        }
+        observedUNCPID = 0
+    }
+
+    private func teardownAXObservers() {
+        teardownNCAXObserver()
+        teardownUNCAXObserver()
     }
 
     private func installDBFileWatchersIfNeeded(dbPath: String) {
@@ -247,7 +654,7 @@ final class NotificationService: ObservableObject {
             if flags.contains(.delete) || flags.contains(.rename) {
                 self.watchedDBPath = nil
             }
-            if self.enabled && self.readNotificationDatabase {
+            if self.readNotificationDatabase {
                 self.scanNotificationDatabaseSync(force: true)
             }
         }
@@ -285,42 +692,114 @@ final class NotificationService: ObservableObject {
         return false
     }
 
-    // MARK: - Popup Lifecycle (Paused on hover or while typing reply)
+    // MARK: - Queue & Popup Lifecycle
 
     func showPopup(_ notif: CapturedNotification, axBanner: AXUIElement? = nil, playSubtleSound: Bool = false) {
+        enqueueOrShow(notif, axBanner: axBanner, playChime: playSubtleSound, bypassFilters: notif.isTest)
+    }
+
+    private func enqueueOrShow(
+        _ notif: CapturedNotification,
+        axBanner: AXUIElement? = nil,
+        playChime: Bool = false,
+        bypassFilters: Bool = false
+    ) {
         if let axBanner {
             liveBannerElements[notif.id] = axBanner
         }
+
         DispatchQueue.main.async {
-            if !self.recentNotifications.contains(where: { $0.dedupeKey == notif.dedupeKey && Date().timeIntervalSince($0.date) < 8 }) {
-                self.recentNotifications.insert(notif, at: 0)
+            if !bypassFilters {
+                if self.isAppMuted(bundleID: notif.bundleID, appName: notif.appName) {
+                    return
+                }
+                if notif.kind == .system && notif.source != .systemHardware && !self.coverSystemNotifications {
+                    return
+                }
+                if (notif.kind == .message || notif.kind == .call || (notif.kind == .appAlert && notif.source != .internalApp)) && !self.coverChatAndApps {
+                    return
+                }
+            }
+
+            var item = notif
+            if !self.detectVerificationCodes && item.kind == .verification {
+                item.verificationCode = nil
+                item.kind = item.canReply ? .message : .appAlert
+            }
+
+            // Record in history (or update existing recent row if same dedupeKey)
+            if let existingIdx = self.recentNotifications.firstIndex(where: {
+                $0.dedupeKey == item.dedupeKey && Date().timeIntervalSince($0.date) < 12
+            }) {
+                var merged = self.recentNotifications[existingIdx]
+                if merged.avatarImage == nil { merged.avatarImage = item.avatarImage }
+                if merged.customActions.isEmpty { merged.customActions = item.customActions }
+                if !merged.canReply && item.canReply { merged.canReply = true }
+                self.recentNotifications[existingIdx] = merged
+                if self.activePopup?.id == merged.id {
+                    self.activePopup = merged
+                }
+                if !bypassFilters { return }
+            } else {
+                self.recentNotifications.insert(item, at: 0)
                 if self.recentNotifications.count > self.maxHistory {
                     self.recentNotifications = Array(self.recentNotifications.prefix(self.maxHistory))
                 }
             }
 
-            guard self.enabled else { return }
-            if playSubtleSound {
-                self.playCleanAlertChime()
+            guard self.enabled && (!self.quietCollectMode || bypassFilters) else { return }
+
+            let shouldPlaySound = playChime || (self.autoDismissMacBanner && self.suppressionStatus.isFullySuppressed && item.source == .macOSDB)
+            if shouldPlaySound {
+                self.playConfiguredAlertSound()
             }
-            self.isReplying = false
-            self.replyText = ""
-            self.activePopup = notif
-            self.scheduleDismiss()
+
+            // If user is actively typing a reply or hovering the current popup, queue the incoming notification smoothly
+            if let current = self.activePopup, (self.isReplying || self.isHoveringPopup) && !bypassFilters && current.id != item.id {
+                if self.popupQueue.count < self.maxQueueSize {
+                    self.popupQueue.append(item)
+                }
+                return
+            }
+
+            // If another popup arrived < 1.1s ago and isn't compact, stack behind active popup briefly
+            if let current = self.activePopup,
+               !current.isCompactToast,
+               !item.isCompactToast,
+               !bypassFilters,
+               Date().timeIntervalSince(current.date) < 1.2,
+               self.popupQueue.count < self.maxQueueSize {
+                self.popupQueue.append(item)
+                return
+            }
+
+            self.presentImmediately(item)
         }
+    }
+
+    private func presentImmediately(_ item: CapturedNotification) {
+        isReplying = false
+        replyText = ""
+        let dur = item.isCompactToast ? min(2.4, popupDuration) : popupDuration
+        activePopupDuration = dur
+        popupProgressToken = UUID()
+        activePopup = item
+        scheduleDismiss()
     }
 
     func scheduleDismiss() {
         dismissWorkItem?.cancel()
-        guard !isReplying && !isHoveringPopup else { return }
+        guard !isReplying && !isHoveringPopup, activePopup != nil else { return }
+        let dur = activePopupDuration
+        popupProgressToken = UUID()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             if !self.isReplying && !self.isHoveringPopup {
-                self.dismissPopup()
+                self.advanceOrDismissPopup()
             }
         }
         dismissWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + popupDuration, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + dur, execute: work)
     }
 
     func setHovering(_ hovering: Bool) {
@@ -339,6 +818,24 @@ final class NotificationService: ObservableObject {
         isReplying = true
     }
 
+    func cancelReply() {
+        isReplying = false
+        replyText = ""
+        scheduleDismiss()
+    }
+
+    private func advanceOrDismissPopup() {
+        dismissWorkItem?.cancel()
+        if !popupQueue.isEmpty {
+            let next = popupQueue.removeFirst()
+            presentImmediately(next)
+        } else {
+            activePopup = nil
+            isReplying = false
+            replyText = ""
+        }
+    }
+
     func dismissPopup(alsoDismissSystemBanner: Bool = false) {
         dismissWorkItem?.cancel()
         if alsoDismissSystemBanner, let current = activePopup, let banner = liveBannerElements[current.id] {
@@ -346,26 +843,126 @@ final class NotificationService: ObservableObject {
                 self.dismissBannerElement(banner, owningWindow: nil)
             }
         }
+        if let curID = activePopup?.id {
+            markReadInHistory(id: curID)
+        }
+        advanceOrDismissPopup()
+    }
+
+    func dismissAllPopups() {
+        dismissWorkItem?.cancel()
+        popupQueue.removeAll()
         activePopup = nil
         isReplying = false
         replyText = ""
     }
 
-    func sendTestNotification() {
-        let tgIcon = findAppIcon(named: "Telegram") ?? NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: nil)
-        let test = CapturedNotification(
-            id: UUID(),
-            dedupeKey: "test-\(UUID().uuidString)",
-            appName: "Telegram",
-            bundleID: "ru.keepcoder.Telegram",
-            appIcon: tgIcon,
-            title: "Alex",
-            subtitle: "",
-            body: "Instant Notch-Only notification test!",
-            date: Date(),
-            isTest: true
-        )
-        showPopup(test, playSubtleSound: true)
+    func markReadInHistory(id: UUID) {
+        if let idx = recentNotifications.firstIndex(where: { $0.id == id }) {
+            recentNotifications[idx].isRead = true
+        }
+    }
+
+    func markAllAsRead() {
+        for i in recentNotifications.indices {
+            recentNotifications[i].isRead = true
+        }
+    }
+
+    // MARK: - Rich Test Notifications
+
+    func sendTestNotification(kind: AlertKind = .message) {
+        switch kind {
+        case .message:
+            let tgIcon = findAppIcon(named: "Telegram")
+                ?? findAppIcon(named: "Messages")
+                ?? NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: nil)
+            let test = CapturedNotification(
+                dedupeKey: "test-msg-\(UUID().uuidString)",
+                kind: .message,
+                severity: .info,
+                source: .internalApp,
+                appName: "Telegram",
+                bundleID: "ru.keepcoder.Telegram",
+                appIcon: tgIcon,
+                title: "Alex Rivera",
+                subtitle: "",
+                body: "Are we ready to ship the new minimal Notch release?",
+                isTest: true,
+                canReply: true
+            )
+            enqueueOrShow(test, playChime: true, bypassFilters: true)
+
+        case .verification:
+            let msgIcon = findAppIcon(named: "Messages")
+                ?? NSImage(systemSymbolName: "message.fill", accessibilityDescription: nil)
+            let test = CapturedNotification(
+                dedupeKey: "test-otp-\(UUID().uuidString)",
+                kind: .verification,
+                severity: .info,
+                source: .internalApp,
+                appName: "Messages",
+                bundleID: "com.apple.MobileSMS",
+                appIcon: msgIcon,
+                sfSymbol: "key.horizontal.fill",
+                title: "Apple Account",
+                body: "Your Apple Account verification code is 482910. Don't share it with anyone.",
+                isTest: true,
+                canReply: false,
+                verificationCode: "482910"
+            )
+            enqueueOrShow(test, playChime: true, bypassFilters: true)
+
+        case .system:
+            let test = CapturedNotification(
+                dedupeKey: "test-sys-\(UUID().uuidString)",
+                kind: .system,
+                severity: .warning,
+                source: .systemHardware,
+                appName: "Battery",
+                bundleID: "_SYSTEM_CENTER_:com.apple.powermanagement",
+                sfSymbol: "battery.25",
+                title: "Low Battery · 10%",
+                body: "Connect to a power source soon to avoid sleep.",
+                isTest: true
+            )
+            enqueueOrShow(test, playChime: true, bypassFilters: true)
+
+        case .call:
+            let calIcon = findAppIcon(named: "Calendar")
+            let test = CapturedNotification(
+                dedupeKey: "test-call-\(UUID().uuidString)",
+                kind: .call,
+                severity: .success,
+                source: .internalApp,
+                appName: "Calendar",
+                bundleID: "com.apple.iCal",
+                appIcon: calIcon,
+                sfSymbol: "video.fill",
+                title: "Design Sync",
+                body: "Starting in 2 minutes · meet.google.com/abc-defg-hij",
+                isTest: true,
+                meetingURL: URL(string: "https://meet.google.com")
+            )
+            enqueueOrShow(test, playChime: true, bypassFilters: true)
+
+        case .appAlert:
+            let test = CapturedNotification(
+                dedupeKey: "test-app-\(UUID().uuidString)",
+                kind: .appAlert,
+                severity: .success,
+                source: .internalApp,
+                appName: "NotchPulse",
+                bundleID: "com.amin.NotchPulse",
+                appIcon: NSApp.applicationIconImage,
+                sfSymbol: "lock.shield.fill",
+                title: "VPN Tunnel Active",
+                body: "Frankfurt VLESS · Split-tunneling enabled",
+                isCompactToast: alertStyle == .compactPill,
+                isTest: true
+            )
+            enqueueOrShow(test, playChime: true, bypassFilters: true)
+        }
     }
 
     func requestAccessibilityPermission() {
@@ -376,9 +973,56 @@ final class NotificationService: ObservableObject {
         }
     }
 
-    // MARK: - Notification Actions (Reply, Mark as Read, Open App)
+    // MARK: - Contextual Actions (Copy OTP, Join Meeting, Custom AX Button, Reply, Mark Read, Open)
+
+    func copyVerificationCode(_ code: String, for notif: CapturedNotification) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(code, forType: .string)
+
+        copiedNotificationID = notif.id
+        markReadInHistory(id: notif.id)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+            if self?.copiedNotificationID == notif.id {
+                self?.copiedNotificationID = nil
+            }
+            if self?.activePopup?.id == notif.id {
+                self?.dismissPopup(alsoDismissSystemBanner: true)
+            }
+        }
+    }
+
+    func performCustomAction(_ action: NotificationActionItem, for notif: CapturedNotification) {
+        markReadInHistory(id: notif.id)
+        if let handler = action.handler {
+            handler()
+            if activePopup?.id == notif.id {
+                dismissPopup()
+            }
+            return
+        }
+        if let keyword = action.axKeyword, let banner = liveBannerElements[notif.id] {
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = self.pressAXAction(on: banner, matching: [keyword.lowercased()], maxDepth: 12)
+            }
+        } else {
+            openSourceApp(notif)
+        }
+        if activePopup?.id == notif.id {
+            dismissPopup()
+        }
+    }
+
+    func openMeeting(_ url: URL, for notif: CapturedNotification) {
+        markReadInHistory(id: notif.id)
+        NSWorkspace.shared.open(url)
+        if activePopup?.id == notif.id {
+            dismissPopup(alsoDismissSystemBanner: true)
+        }
+    }
 
     func markAsRead(_ notif: CapturedNotification) {
+        markReadInHistory(id: notif.id)
         if notif.isTest {
             dismissPopup()
             return
@@ -388,16 +1032,15 @@ final class NotificationService: ObservableObject {
                 if self.pressAXAction(on: banner, matching: ["mark as read", "read"], maxDepth: 10) {
                     return
                 }
-                _ = AXUIElementPerformAction(banner, kAXPressAction as CFString)
+                self.dismissBannerElement(banner, owningWindow: nil)
             }
-        } else {
-            openSourceApp(notif)
         }
         dismissPopup()
     }
 
     func openSourceApp(_ notif: CapturedNotification) {
-        if notif.isTest {
+        markReadInHistory(id: notif.id)
+        if notif.isTest || notif.source == .systemHardware || notif.bundleID == "com.amin.NotchPulse" {
             dismissPopup()
             return
         }
@@ -410,13 +1053,16 @@ final class NotificationService: ObservableObject {
         } else {
             activateApp(named: notif.appName, bundleID: notif.bundleID)
         }
-        dismissPopup()
+        if activePopup?.id == notif.id {
+            dismissPopup()
+        }
     }
 
     func sendReply(for notif: CapturedNotification, message: String) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        markReadInHistory(id: notif.id)
         if notif.isTest {
             dismissPopup()
             return
@@ -463,7 +1109,7 @@ final class NotificationService: ObservableObject {
     }
 
     private func tryNativeAXReply(banner: AXUIElement, message: String) -> Bool {
-        guard pressAXAction(on: banner, matching: ["reply"], maxDepth: 10) else {
+        guard pressAXAction(on: banner, matching: ["reply", "پاسخ", "répondre", "antworten", "responder"], maxDepth: 10) else {
             return false
         }
         Thread.sleep(forTimeInterval: 0.25)
@@ -475,7 +1121,7 @@ final class NotificationService: ObservableObject {
         guard setRes == .success else { return false }
         Thread.sleep(forTimeInterval: 0.10)
 
-        if pressAXAction(on: banner, matching: ["send"], maxDepth: 10) {
+        if pressAXAction(on: banner, matching: ["send", "ارسال", "envoyer", "senden"], maxDepth: 10) {
             return true
         }
         return AXUIElementPerformAction(textField, kAXConfirmAction as CFString) == .success
@@ -536,9 +1182,14 @@ final class NotificationService: ObservableObject {
     }
 
     private func activateApp(named appName: String, bundleID: String) {
-        if !bundleID.isEmpty,
+        if !bundleID.isEmpty, !bundleID.hasPrefix("_SYSTEM_CENTER_:"),
            let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) {
             app.activate(options: [.activateIgnoringOtherApps])
+            return
+        }
+        if !bundleID.isEmpty, !bundleID.hasPrefix("_SYSTEM_CENTER_:"),
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
             return
         }
         if let app = NSWorkspace.shared.runningApplications.first(where: {
@@ -548,26 +1199,30 @@ final class NotificationService: ObservableObject {
         }
     }
 
-    // MARK: - Instant NotificationCenter AX Scanner & System Popup Suppressor
+    // MARK: - Instant NotificationCenter & UserNotificationCenter AX Scanner + Suppressor
 
     private func teleportWindowOffscreen(_ window: AXUIElement) {
         var offscreen = CGPoint(x: 32000, y: -32000)
         if let posVal = AXValueCreate(.cgPoint, &offscreen) {
             _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
         }
+        _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
     }
 
-    private func isCompactBannerWindow(_ window: AXUIElement) -> Bool {
-        if let size = axSize(window, kAXSizeAttribute) {
-            // Notification Center's full sidebar is tall (> 500px); individual popup banner windows are compact (< 420px)
-            if size.height >= 28 && size.height <= 420 && size.width >= 160 && size.width <= 560 {
+    private func isTopRightBannerWindow(_ window: AXUIElement) -> Bool {
+        guard let size = axSize(window, kAXSizeAttribute) else { return false }
+        // Exclude tall Notification Center right-hand drawer (> 480px) & tiny invisible helpers
+        guard size.height >= 28 && size.height <= 460 && size.width >= 160 && size.width <= 580 else {
+            return false
+        }
+        if let pos = axPoint(window, kAXPositionAttribute) {
+            let screenWidth = NSScreen.main?.frame.width ?? 1440
+            // Top-right banner region in Quartz coordinates (origin 0,0 at top-left)
+            if pos.x >= screenWidth * 0.45 && pos.y >= -20 && pos.y <= 460 {
                 return true
             }
-            if size.height > 480 {
-                return false
-            }
         }
-        return false
+        return true
     }
 
     private func dismissBannerElement(_ banner: AXUIElement, owningWindow: AXUIElement?) {
@@ -576,17 +1231,13 @@ final class NotificationService: ObservableObject {
         }
 
         let closeKeywords = [
-            "close", "clear", "dismiss", "cancel",
+            "close", "clear all", "clear", "dismiss", "cancel",
             "بستن", "پاک", "fermer", "schließen", "cerrar", "chiudi", "закрыть", "关闭", "閉じる", "닫기"
         ]
 
-        // 1. Search custom AXActions (checking BOTH raw action name AND localized AXUIElementCopyActionDescription!)
-        //    and AXButtons across the banner subtree (depth 0..14)
         if pressAXAction(on: banner, matching: closeKeywords, maxDepth: 14) {
             return
         }
-
-        // 2. Try kAXCancelAction & kAXCloseButtonAttribute on banner
         if AXUIElementPerformAction(banner, kAXCancelAction as CFString) == .success {
             return
         }
@@ -594,7 +1245,6 @@ final class NotificationService: ObservableObject {
             return
         }
 
-        // 3. Walk up parent chain to owningWindow and try custom Close actions / close button there too
         if let owningWindow {
             if pressAXAction(on: owningWindow, matching: closeKeywords, maxDepth: 14) {
                 return
@@ -615,8 +1265,8 @@ final class NotificationService: ObservableObject {
         return false
     }
 
-    private func scanNotificationCenterSync(ncPID: pid_t, autoDismiss: Bool) {
-        let appElem = AXUIElementCreateApplication(ncPID)
+    private func scanNotificationCenterSync(pid: pid_t, autoDismiss: Bool, isUNC: Bool) {
+        let appElem = AXUIElementCreateApplication(pid)
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
               let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
@@ -624,38 +1274,57 @@ final class NotificationService: ObservableObject {
         }
 
         let now = Date()
-        seenTimestamps = seenTimestamps.filter { now.timeIntervalSince($0.value) < 60 }
+        recentDedupeRecords = recentDedupeRecords.filter { now.timeIntervalSince($0.date) < 45 }
 
         for window in windows {
             let winSubrole = (axString(window, kAXSubroleAttribute) ?? "").lowercased()
             let winRole = (axString(window, kAXRoleAttribute) ?? "").lowercased()
-            if winSubrole.contains("widget") || winRole.contains("widget") {
+            let winIdent = (axString(window, kAXIdentifierAttribute) ?? "").lowercased()
+            if winSubrole.contains("widget") || winRole.contains("widget") || winIdent.contains("widget") {
                 continue
             }
 
-            // Strictly match real AXNotificationCenterBanner / AXNotificationCenterAlert elements only
-            // (never treat macOS Desktop Widgets like Calendar "No Events Today" as notifications!)
-            let banners = findNotificationBanners(in: window, depth: 0, maxDepth: 16)
-            guard !banners.isEmpty else { continue }
+            let isCompactPopupWin = isUNC || isTopRightBannerWindow(window)
+            var banners = findNotificationBanners(in: window, depth: 0, maxDepth: 16)
 
-            let isCompactPopupWin = isCompactBannerWindow(window)
+            // UserNotificationCenter dialogs or early-frame top-right NotificationCenter panels
+            if banners.isEmpty && isUNC {
+                banners = [window]
+            }
+
+            if banners.isEmpty {
+                if autoDismiss && isCompactPopupWin && !isUNC {
+                    // Check if window has notification-like description or close action before inner subrole mounts
+                    let desc = (axString(window, kAXDescriptionAttribute) ?? "").lowercased()
+                    if desc.contains("notification") || desc.contains("alert") {
+                        teleportWindowOffscreen(window)
+                    }
+                }
+                continue
+            }
+
             if autoDismiss && isCompactPopupWin {
                 teleportWindowOffscreen(window)
             }
 
             for banner in banners {
-                if let parsed = extractNotification(from: banner) {
+                if let parsed = extractNotification(from: banner, isUNC: isUNC) {
                     if autoDismiss {
                         dismissBannerElement(banner, owningWindow: isCompactPopupWin ? window : nil)
+                        if canReadNotificationDB && readNotificationDatabase {
+                            bannerSilencer.applyZeroFlashSuppression(canReadDB: true, forceCheck: true)
+                        }
                     }
 
-                    if let lastSeen = seenTimestamps[parsed.dedupeKey], now.timeIntervalSince(lastSeen) < 15 {
+                    if let existingID = findDuplicateRecentID(for: parsed, now: now) {
+                        upgradeExistingNotificationFromAX(id: existingID, from: parsed, banner: autoDismiss ? nil : banner)
                         continue
                     }
-                    seenTimestamps[parsed.dedupeKey] = now
-                    showPopup(parsed, axBanner: autoDismiss ? nil : banner)
+
+                    recordDedupe(parsed, now: now)
+                    enqueueOrShow(parsed, axBanner: autoDismiss ? nil : banner)
                 } else if autoDismiss && isCompactPopupWin {
-                    teleportWindowOffscreen(window)
+                    dismissBannerElement(banner, owningWindow: window)
                 }
             }
         }
@@ -664,7 +1333,8 @@ final class NotificationService: ObservableObject {
     private func findNotificationBanners(in element: AXUIElement, depth: Int, maxDepth: Int) -> [AXUIElement] {
         guard depth <= maxDepth else { return [] }
         let subrole = axString(element, kAXSubroleAttribute) ?? ""
-        if subrole.lowercased().contains("widget") {
+        let lowerSub = subrole.lowercased()
+        if lowerSub.contains("widget") {
             return []
         }
         if subrole == "AXNotificationCenterBanner" || subrole == "AXNotificationCenterAlert" {
@@ -684,9 +1354,12 @@ final class NotificationService: ObservableObject {
         return found
     }
 
-    private func extractNotification(from banner: AXUIElement) -> CapturedNotification? {
+    private func extractNotification(from banner: AXUIElement, isUNC: Bool) -> CapturedNotification? {
         var texts: [String] = []
         collectStaticTexts(in: banner, into: &texts, depth: 0, maxDepth: 14)
+
+        let subrole = axString(banner, kAXSubroleAttribute) ?? ""
+        let isAlertSubrole = isUNC || subrole == "AXNotificationCenterAlert"
 
         let noise: Set<String> = [
             "close", "options", "reply", "now", "clear", "clear all",
@@ -696,23 +1369,20 @@ final class NotificationService: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !noise.contains($0.lowercased()) }
 
-        // Also check AXDescription on the banner itself (SwiftUI banners often pack "<App>, <Title>, <Body>" here immediately!)
         let desc = axString(banner, kAXDescriptionAttribute) ?? ""
         if cleaned.isEmpty && desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return nil
         }
 
-        var appName = ""
-        var bundleID = ""
+        var appName = isUNC ? "System Alert" : ""
+        var bundleID = isUNC ? "com.apple.UserNotificationCenter" : ""
         var appIcon: NSImage? = nil
 
         let descParts = desc.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        if let firstPart = descParts.first {
-            if let matched = matchApp(name: firstPart) {
-                appName = matched.name
-                bundleID = matched.bundleID
-                appIcon = matched.icon
-            }
+        if !isUNC, let firstPart = descParts.first, let matched = matchApp(name: firstPart) {
+            appName = matched.name
+            bundleID = matched.bundleID
+            appIcon = matched.icon
         }
 
         if appName.isEmpty {
@@ -727,36 +1397,214 @@ final class NotificationService: ObservableObject {
         }
 
         if appName.isEmpty {
-            appName = descParts.first ?? "Notification"
-            appIcon = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: nil)
+            appName = descParts.first ?? "macOS"
         }
 
         let sourceLines = !cleaned.isEmpty ? cleaned : Array(descParts.dropFirst())
         let contentLines = sourceLines.filter { $0.localizedCaseInsensitiveCompare(appName) != .orderedSame }
         let title = contentLines.first ?? appName
         let subtitle = contentLines.count >= 3 ? contentLines[1] : ""
-        let body = contentLines.count >= 3 ? contentLines[2] : (contentLines.count == 2 ? contentLines[1] : "")
+        let body = contentLines.count >= 3 ? contentLines.dropFirst(2).joined(separator: " · ") : (contentLines.count == 2 ? contentLines[1] : "")
         let finalBody = body.isEmpty ? subtitle : body
 
         guard !title.isEmpty || !finalBody.isEmpty else { return nil }
 
-        let dedupe = makeDedupeKey(title: title, body: finalBody)
-        return CapturedNotification(
-            id: UUID(),
-            dedupeKey: dedupe,
-            appName: appName,
+        let extractedActions = extractInteractiveActions(from: banner)
+        let hasReplyAct = extractedActions.hasReply
+        let classification = NotificationClassifier.classify(
             bundleID: bundleID,
-            appIcon: appIcon,
+            appName: appName,
             title: title,
             subtitle: subtitle,
             body: finalBody,
-            date: Date(),
-            isTest: false
+            isAlertSubrole: isAlertSubrole,
+            hasNativeReplyAction: hasReplyAct
+        )
+
+        if let sys = classification.systemIdentity {
+            if bundleID.isEmpty || isUNC {
+                appName = sys.displayName
+            }
+        }
+
+        let avatar = extractAvatarImage(from: banner, depth: 0, maxDepth: 10)
+        let dedupe = makeDedupeKey(appName: appName, title: title, body: finalBody)
+
+        return CapturedNotification(
+            dedupeKey: dedupe,
+            kind: classification.kind,
+            severity: classification.severity,
+            source: .macOSAX,
+            appName: appName,
+            bundleID: bundleID,
+            appIcon: appIcon,
+            sfSymbol: classification.systemIdentity?.sfSymbol,
+            avatarImage: avatar,
+            title: title,
+            subtitle: subtitle,
+            body: finalBody,
+            isCompactToast: alertStyle == .compactPill && classification.otp == nil && extractedActions.items.isEmpty,
+            canReply: classification.canReply,
+            verificationCode: classification.otp,
+            meetingURL: classification.meetingURL,
+            customActions: extractedActions.items
         )
     }
 
-    private func makeDedupeKey(title: String, body: String) -> String {
-        "\(title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(body.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    private func extractInteractiveActions(from banner: AXUIElement) -> (hasReply: Bool, items: [NotificationActionItem]) {
+        var hasReply = false
+        var items: [NotificationActionItem] = []
+        var seenTitles: Set<String> = []
+
+        let skipWords = [
+            "close", "clear", "dismiss", "cancel", "options", "show", "open",
+            "mute", "turn off", "axpress", "axshowmenu", "notification", "stack",
+            "بستن", "پاک", "fermer", "schließen", "cerrar"
+        ]
+        let replyWords = ["reply", "پاسخ", "répondre", "antworten", "responder"]
+
+        func considerActionTitle(_ rawTitle: String, keyword: String) {
+            let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2 && trimmed.count <= 22 else { return }
+            let lower = trimmed.lowercased()
+            if replyWords.contains(where: { lower.contains($0) }) {
+                hasReply = true
+                return
+            }
+            if lower == "mark as read" || lower == "read" {
+                return
+            }
+            if skipWords.contains(where: { lower.contains($0) }) {
+                return
+            }
+            guard !seenTitles.contains(lower), items.count < 2 else { return }
+            seenTitles.insert(lower)
+            items.append(NotificationActionItem(
+                title: trimmed,
+                isProminent: items.isEmpty,
+                axKeyword: keyword
+            ))
+        }
+
+        var actionsRef: CFArray?
+        if AXUIElementCopyActionNames(banner, &actionsRef) == .success,
+           let actions = actionsRef as? [String] {
+            for act in actions {
+                var descRef: CFString?
+                if AXUIElementCopyActionDescription(banner, act as CFString, &descRef) == .success,
+                   let desc = descRef as String? {
+                    considerActionTitle(desc, keyword: desc)
+                }
+            }
+        }
+
+        collectButtonTitles(in: banner, depth: 0, maxDepth: 10) { btnTitle in
+            considerActionTitle(btnTitle, keyword: btnTitle)
+        }
+
+        return (hasReply, items)
+    }
+
+    private func collectButtonTitles(in element: AXUIElement, depth: Int, maxDepth: Int, visit: (String) -> Void) {
+        guard depth <= maxDepth else { return }
+        if axString(element, kAXRoleAttribute) == (kAXButtonRole as String) {
+            if let t = axString(element, kAXTitleAttribute) ?? axString(element, kAXDescriptionAttribute) {
+                visit(t)
+            }
+        }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else { return }
+        for child in children {
+            collectButtonTitles(in: child, depth: depth + 1, maxDepth: maxDepth, visit: visit)
+        }
+    }
+
+    private func extractAvatarImage(from element: AXUIElement, depth: Int, maxDepth: Int) -> NSImage? {
+        guard depth <= maxDepth else { return nil }
+        if axString(element, kAXRoleAttribute) == (kAXImageRole as String) {
+            if let sz = axSize(element, kAXSizeAttribute), sz.width >= 26 && sz.width <= 96 {
+                // Only use explicit file URL attribute if exposed by SwiftUI attachment
+                var urlRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRef) == .success,
+                   let url = urlRef as? URL, url.isFileURL,
+                   let img = NSImage(contentsOf: url) {
+                    return img
+                }
+            }
+        }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else { return nil }
+        for child in children {
+            if let found = extractAvatarImage(from: child, depth: depth + 1, maxDepth: maxDepth) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Smart Cross-Source Deduplication
+
+    private func makeDedupeKey(appName: String, title: String, body: String) -> String {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let b = body.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(t)|\(b)"
+    }
+
+    private func normalizedContentSignature(_ notif: CapturedNotification) -> (appKey: String, normText: String) {
+        let appKey = (notif.bundleID.isEmpty ? notif.appName : notif.bundleID).lowercased()
+        let combined = "\(notif.title) \(notif.subtitle) \(notif.body)"
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return (appKey, combined)
+    }
+
+    private func findDuplicateRecentID(for candidate: CapturedNotification, now: Date) -> UUID? {
+        let sig = normalizedContentSignature(candidate)
+        for rec in recentDedupeRecords where now.timeIntervalSince(rec.date) < 14 {
+            if rec.key == candidate.dedupeKey {
+                return rec.id
+            }
+            if !sig.normText.isEmpty && !rec.normText.isEmpty {
+                let sameOrRelatedApp = (rec.appKey == sig.appKey) || rec.appKey.contains(sig.appKey) || sig.appKey.contains(rec.appKey)
+                if sameOrRelatedApp && (rec.normText == sig.normText || rec.normText.contains(sig.normText) || sig.normText.contains(rec.normText)) {
+                    return rec.id
+                }
+            }
+        }
+        return nil
+    }
+
+    private func recordDedupe(_ notif: CapturedNotification, now: Date) {
+        let sig = normalizedContentSignature(notif)
+        recentDedupeRecords.append((key: notif.dedupeKey, appKey: sig.appKey, normText: sig.normText, date: now, id: notif.id))
+    }
+
+    private func upgradeExistingNotificationFromAX(id: UUID, from axParsed: CapturedNotification, banner: AXUIElement?) {
+        if let banner {
+            liveBannerElements[id] = banner
+        }
+        guard !axParsed.customActions.isEmpty || axParsed.avatarImage != nil || axParsed.canReply else { return }
+        DispatchQueue.main.async {
+            if let idx = self.recentNotifications.firstIndex(where: { $0.id == id }) {
+                if self.recentNotifications[idx].customActions.isEmpty && !axParsed.customActions.isEmpty {
+                    self.recentNotifications[idx].customActions = axParsed.customActions
+                }
+                if self.recentNotifications[idx].avatarImage == nil, let av = axParsed.avatarImage {
+                    self.recentNotifications[idx].avatarImage = av
+                }
+                if !self.recentNotifications[idx].canReply && axParsed.canReply {
+                    self.recentNotifications[idx].canReply = true
+                }
+                let updated = self.recentNotifications[idx]
+                if self.activePopup?.id == id {
+                    self.activePopup = updated
+                }
+            }
+        }
     }
 
     private func collectStaticTexts(in element: AXUIElement, into out: inout [String], depth: Int, maxDepth: Int) {
@@ -781,8 +1629,6 @@ final class NotificationService: ObservableObject {
         }
     }
 
-    /// Recursively searches `element` and its descendants for custom AXActions (checking BOTH action name
-    /// and `AXUIElementCopyActionDescription` for SwiftUI custom actions) as well as matching AXButtons.
     private func pressAXAction(on element: AXUIElement, matching keywords: [String], maxDepth: Int) -> Bool {
         if pressCustomActionRecursive(on: element, matching: keywords, depth: 0, maxDepth: maxDepth) {
             return true
@@ -891,6 +1737,15 @@ final class NotificationService: ObservableObject {
         return sz
     }
 
+    private func axPoint(_ element: AXUIElement, _ attr: String) -> CGPoint? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
+              let val = ref, CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero
+        guard AXValueGetValue(val as! AXValue, .cgPoint, &pt) else { return nil }
+        return pt
+    }
+
     private func matchApp(name: String) -> (name: String, bundleID: String, icon: NSImage?)? {
         let lower = name.lowercased()
         for app in NSWorkspace.shared.runningApplications {
@@ -902,7 +1757,7 @@ final class NotificationService: ObservableObject {
         return nil
     }
 
-    // MARK: - Event-Driven Zero-Flash SQLite WAL Reader (Works with DND / Banners OFF)
+    // MARK: - Event-Driven Zero-Flash SQLite WAL Reader (`usernoted` DB)
 
     func openFullDiskAccessSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
@@ -919,7 +1774,13 @@ final class NotificationService: ObservableObject {
             }
             let readable = path != nil
             DispatchQueue.main.async {
+                let changed = (self.canReadNotificationDB != readable)
                 self.canReadNotificationDB = readable
+                if changed || readable {
+                    self.syncSystemSuppressionEngine(force: changed)
+                } else {
+                    self.refreshSuppressionStatus()
+                }
             }
         }
     }
@@ -951,18 +1812,23 @@ final class NotificationService: ObservableObject {
 
     private func scanNotificationDatabaseSync(force: Bool) {
         guard let dbPath = watchedDBPath ?? resolveNotificationDBPath() else {
-            DispatchQueue.main.async { self.canReadNotificationDB = false }
+            DispatchQueue.main.async {
+                self.canReadNotificationDB = false
+                self.refreshSuppressionStatus()
+            }
             return
         }
         if !canReadNotificationDB {
-            DispatchQueue.main.async { self.canReadNotificationDB = true }
+            DispatchQueue.main.async {
+                self.canReadNotificationDB = true
+                self.syncSystemSuppressionEngine(force: true)
+            }
         }
 
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else { return }
         defer { sqlite3_close(db) }
 
-        // Read latest WAL frames immediately without waiting for checkpoint
         sqlite3_exec(db, "PRAGMA read_uncommitted = 1;", nil, nil, nil)
 
         if lastDBRecID < 0 {
@@ -982,7 +1848,7 @@ final class NotificationService: ObservableObject {
         JOIN app a ON r.app_id = a.app_id
         WHERE r.rec_id > ?
         ORDER BY r.rec_id ASC
-        LIMIT 10
+        LIMIT 15
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -990,7 +1856,7 @@ final class NotificationService: ObservableObject {
         sqlite3_bind_int64(stmt, 1, lastDBRecID)
 
         let now = Date()
-        seenTimestamps = seenTimestamps.filter { now.timeIntervalSince($0.value) < 60 }
+        recentDedupeRecords = recentDedupeRecords.filter { now.timeIntervalSince($0.date) < 45 }
 
         while sqlite3_step(stmt) == SQLITE_ROW {
             let recID = sqlite3_column_int64(stmt, 0)
@@ -999,17 +1865,18 @@ final class NotificationService: ObservableObject {
             }
 
             let bundleID = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            guard bundleID != "com.amin.NotchPulse" else { continue }
             guard let blobPtr = sqlite3_column_blob(stmt, 2) else { continue }
             let blobLen = Int(sqlite3_column_bytes(stmt, 2))
             guard blobLen > 0 else { continue }
             let plistData = Data(bytes: blobPtr, count: blobLen)
 
             guard let parsed = parseNotificationPlist(plistData, bundleID: bundleID) else { continue }
-            if let lastSeen = seenTimestamps[parsed.dedupeKey], now.timeIntervalSince(lastSeen) < 15 {
+            if findDuplicateRecentID(for: parsed, now: now) != nil {
                 continue
             }
-            seenTimestamps[parsed.dedupeKey] = now
-            showPopup(parsed, axBanner: nil)
+            recordDedupe(parsed, now: now)
+            enqueueOrShow(parsed, axBanner: nil)
         }
     }
 
@@ -1017,82 +1884,212 @@ final class NotificationService: ObservableObject {
         guard let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
             return nil
         }
-        let req = (root["req"] as? [String: Any]) ?? root
-        let title = (req["titl"] as? String) ?? ""
-        let subtitle = (req["subt"] as? String) ?? ""
-        let body = (req["body"] as? String) ?? ""
-        guard !title.isEmpty || !body.isEmpty else { return nil }
 
-        var appName = bundleID.split(separator: ".").last.map(String.init) ?? "Notification"
+        let req = (root["req"] as? [String: Any]) ?? root
+        let cleanBundleID = bundleID.replacingOccurrences(of: "_SYSTEM_CENTER_:", with: "")
+        let appBundleURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: cleanBundleID)
+        let sourceBundle = appBundleURL.flatMap { Bundle(url: $0) }
+
+        let rawTitle = extractTextValue(req["titl"], bundle: sourceBundle, locArgs: req["tla"] as? [Any])
+        let rawSubtitle = extractTextValue(req["subt"], bundle: sourceBundle, locArgs: req["sla"] as? [Any])
+        var rawBody = extractTextValue(req["body"], bundle: sourceBundle, locArgs: req["bla"] as? [Any])
+
+        // Fallback for NSKeyedArchiver encoded system notifications
+        if rawTitle.isEmpty && rawBody.isEmpty, let objects = root["$objects"] as? [Any] {
+            let strings = objects.compactMap { $0 as? String }.filter {
+                !$0.hasPrefix("$") && !$0.hasPrefix("NS") && !$0.hasPrefix("UN") && $0.count > 1 && !$0.contains("com.apple.")
+            }
+            if let first = strings.first {
+                rawBody = strings.dropFirst().first ?? first
+            }
+        }
+
+        guard !rawTitle.isEmpty || !rawBody.isEmpty || !rawSubtitle.isEmpty else { return nil }
+
+        let sysIdentity = NotificationClassifier.resolveSystemIdentity(
+            bundleID: bundleID,
+            fallbackTitle: rawTitle,
+            body: rawBody
+        )
+
+        var appName = sysIdentity?.displayName
+            ?? NotificationClassifier.humanizeIdentifier(cleanBundleID.split(separator: ".").last.map(String.init) ?? "Notification")
         var appIcon: NSImage? = nil
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            appName = Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-                ?? Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleName") as? String
+
+        if let appURL = appBundleURL {
+            appName = sourceBundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                ?? sourceBundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
                 ?? appURL.deletingPathExtension().lastPathComponent
             appIcon = NSWorkspace.shared.icon(forFile: appURL.path)
-        } else if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) {
+        } else if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == cleanBundleID }) {
             appName = running.localizedName ?? appName
             appIcon = running.icon
         }
 
-        let displayTitle = title.isEmpty ? appName : title
-        let displayBody = body.isEmpty ? subtitle : body
-        let dedupe = makeDedupeKey(title: displayTitle, body: displayBody)
+        let displayTitle = rawTitle.isEmpty ? appName : rawTitle
+        let displayBody = rawBody.isEmpty ? rawSubtitle : rawBody
+        let displaySubtitle = rawBody.isEmpty ? "" : rawSubtitle
+        let attachmentImg = extractAttachmentThumbnail(from: req)
+
+        let classification = NotificationClassifier.classify(
+            bundleID: bundleID,
+            appName: appName,
+            title: displayTitle,
+            subtitle: displaySubtitle,
+            body: displayBody
+        )
+
+        let dedupe = makeDedupeKey(appName: appName, title: displayTitle, body: displayBody)
 
         return CapturedNotification(
-            id: UUID(),
             dedupeKey: dedupe,
+            kind: classification.kind,
+            severity: classification.severity,
+            source: .macOSDB,
             appName: appName,
             bundleID: bundleID,
-            appIcon: appIcon ?? NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: nil),
+            appIcon: appIcon,
+            sfSymbol: classification.systemIdentity?.sfSymbol,
+            avatarImage: attachmentImg,
             title: displayTitle,
-            subtitle: subtitle,
+            subtitle: displaySubtitle,
             body: displayBody,
-            date: Date(),
-            isTest: false
+            isCompactToast: alertStyle == .compactPill && classification.otp == nil,
+            canReply: classification.canReply,
+            verificationCode: classification.otp,
+            meetingURL: classification.meetingURL
         )
     }
 
-    private func findAppIcon(named name: String) -> NSImage? {
-        matchApp(name: name)?.icon
-    }
-
-    private func playCleanAlertChime() {
-        if alertSoundPlayer == nil {
-            alertSoundPlayer = Self.buildSoftChimePlayer()
+    private func extractTextValue(_ value: Any?, bundle: Bundle?, locArgs: [Any]?) -> String {
+        guard let value else { return "" }
+        if let str = value as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            if let bundle {
+                let localized = bundle.localizedString(forKey: trimmed, value: trimmed, table: nil)
+                if let args = locArgs, !args.isEmpty {
+                    let cArgs = args.map { "\($0)" as CVarArg }
+                    return String(format: localized, arguments: cArgs)
+                }
+                return localized
+            }
+            return trimmed
         }
-        alertSoundPlayer?.currentTime = 0
-        alertSoundPlayer?.volume = 0.55
-        alertSoundPlayer?.play()
+        if let dict = value as? [String: Any] {
+            if let str = (dict["NS.string"] as? String) ?? (dict["dflt"] as? String) ?? (dict["loc-key"] as? String) {
+                return extractTextValue(str, bundle: bundle, locArgs: (dict["loc-args"] as? [Any]) ?? locArgs)
+            }
+            if let objects = dict["$objects"] as? [Any] {
+                for obj in objects {
+                    if let s = obj as? String, s != "$null", !s.hasPrefix("NS") {
+                        return s
+                    }
+                }
+            }
+        }
+        return ""
     }
 
-    /// Synthesizes a smooth 2-note glass chime (C6 -> G6) with soft 15ms fade-in to avoid CoreAudio click/noise.
-    private static func buildSoftChimePlayer() -> AVAudioPlayer? {
+    private func extractAttachmentThumbnail(from req: [String: Any]) -> NSImage? {
+        if let imgData = req["imag"] as? Data, let img = NSImage(data: imgData) {
+            return img
+        }
+        if let attcs = req["attc"] as? [[String: Any]] {
+            for item in attcs {
+                if let urlStr = (item["url"] as? String) ?? (item["path"] as? String) {
+                    let url = urlStr.hasPrefix("file://") ? URL(string: urlStr) : URL(fileURLWithPath: urlStr)
+                    if let url, FileManager.default.isReadableFile(atPath: url.path),
+                       let img = NSImage(contentsOf: url) {
+                        return img
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findAppIcon(named name: String) -> NSImage? {
+        if let running = matchApp(name: name)?.icon {
+            return running
+        }
+        let appPaths = ["/Applications/\(name).app", "/System/Applications/\(name).app"]
+        for p in appPaths where FileManager.default.fileExists(atPath: p) {
+            return NSWorkspace.shared.icon(forFile: p)
+        }
+        return nil
+    }
+
+    // MARK: - Minimal Synthesized Chimes
+
+    private func playConfiguredAlertSound() {
+        switch alertSound {
+        case .none:
+            return
+        case .glassChime:
+            if glassChimePlayer == nil {
+                glassChimePlayer = Self.buildGlassChimePlayer()
+            }
+            glassChimePlayer?.currentTime = 0
+            glassChimePlayer?.volume = 0.50
+            glassChimePlayer?.play()
+        case .softPulse:
+            if softPulsePlayer == nil {
+                softPulsePlayer = Self.buildSoftPulsePlayer()
+            }
+            softPulsePlayer?.currentTime = 0
+            softPulsePlayer?.volume = 0.45
+            softPulsePlayer?.play()
+        }
+    }
+
+    /// Synthesizes a smooth 2-note glass chime (C6 -> G6) with 15ms fade-in.
+    private static func buildGlassChimePlayer() -> AVAudioPlayer? {
         let sampleRate = 48000
-        let durationSec = 0.55
+        let durationSec = 0.50
         let frameCount = Int(Double(sampleRate) * durationSec)
         var pcm = [Int16](repeating: 0, count: frameCount * 2)
 
         for i in 0..<frameCount {
             let t = Double(i) / Double(sampleRate)
-            // Note 1: C6 (1046.5 Hz) at t=0
-            let a1 = min(1.0, t / 0.015) * exp(-t * 9.0)
-            let w1 = (sin(2.0 * .pi * 1046.5 * t) + 0.25 * sin(2.0 * .pi * 2093.0 * t)) * a1
+            let a1 = min(1.0, t / 0.015) * exp(-t * 9.5)
+            let w1 = (sin(2.0 * .pi * 1046.5 * t) + 0.22 * sin(2.0 * .pi * 2093.0 * t)) * a1
 
-            // Note 2: G6 (1567.98 Hz) at t=0.11s
-            let t2 = t - 0.11
+            let t2 = t - 0.105
             var w2 = 0.0
             if t2 > 0 {
-                let a2 = min(1.0, t2 / 0.015) * exp(-t2 * 8.0)
-                w2 = (sin(2.0 * .pi * 1567.98 * t2) + 0.22 * sin(2.0 * .pi * 3135.96 * t2)) * a2
+                let a2 = min(1.0, t2 / 0.015) * exp(-t2 * 8.5)
+                w2 = (sin(2.0 * .pi * 1567.98 * t2) + 0.18 * sin(2.0 * .pi * 3135.96 * t2)) * a2
             }
 
-            let val = max(-1.0, min(1.0, (w1 + w2) * 0.35))
+            let val = max(-1.0, min(1.0, (w1 + w2) * 0.32))
             let s16 = Int16(val * Double(Int16.max))
             pcm[i * 2] = s16
             pcm[i * 2 + 1] = s16
         }
+        return makeWAVPlayer(pcm: pcm, sampleRate: sampleRate)
+    }
 
+    /// Synthesizes an ultra-minimal warm single droplet pulse (E5 -> B5 subtle harmonic).
+    private static func buildSoftPulsePlayer() -> AVAudioPlayer? {
+        let sampleRate = 48000
+        let durationSec = 0.32
+        let frameCount = Int(Double(sampleRate) * durationSec)
+        var pcm = [Int16](repeating: 0, count: frameCount * 2)
+
+        for i in 0..<frameCount {
+            let t = Double(i) / Double(sampleRate)
+            let env = min(1.0, t / 0.012) * exp(-t * 14.0)
+            let wave = (sin(2.0 * .pi * 659.25 * t) + 0.30 * sin(2.0 * .pi * 987.77 * t)) * env
+            let val = max(-1.0, min(1.0, wave * 0.28))
+            let s16 = Int16(val * Double(Int16.max))
+            pcm[i * 2] = s16
+            pcm[i * 2 + 1] = s16
+        }
+        return makeWAVPlayer(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    private static func makeWAVPlayer(pcm: [Int16], sampleRate: Int) -> AVAudioPlayer? {
         let dataBytes = pcm.count * 2
         var wav = Data()
         func u32(_ v: UInt32) { var le = v.littleEndian; wav.append(Data(bytes: &le, count: 4)) }

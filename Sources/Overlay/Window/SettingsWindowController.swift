@@ -39,6 +39,7 @@ final class SettingsWindowController: NSWindowController {
 
         let root = NotchSettingsView()
             .environmentObject(appState)
+            .environmentObject(appState.notificationService)
             .environmentObject(appState.inputAudio)
             .environmentObject(appState.vpnService)
             .environmentObject(appState.perAppMixer)
@@ -60,6 +61,7 @@ final class SettingsWindowController: NSWindowController {
 
 private enum SettingsSection: String, CaseIterable, Identifiable {
     case modules = "Modules"
+    case alerts = "Alerts"
     case appearance = "Appearance"
     case shortcuts = "Shortcuts"
     case permissions = "Permissions"
@@ -70,6 +72,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .modules: return "square.grid.2x2"
+        case .alerts: return "bell.badge.fill"
         case .appearance: return "slider.horizontal.3"
         case .shortcuts: return "command"
         case .permissions: return "checkmark.shield"
@@ -80,6 +83,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
 
 struct NotchSettingsView: View {
     @EnvironmentObject var appState: AppState
+    @EnvironmentObject var notificationService: NotificationService
     @EnvironmentObject var inputAudio: InputAudioManager
     @EnvironmentObject var vpnService: VPNService
     @EnvironmentObject var perAppMixer: PerAppAudioMixer
@@ -134,33 +138,33 @@ struct NotchSettingsView: View {
                         }
                     }
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         ForEach(SettingsSection.allCases) { sec in
                             Button {
                                 withAnimation(.easeInOut(duration: 0.15)) {
                                     section = sec
                                 }
-                                if sec == .permissions { refreshPermissions() }
+                                if sec == .permissions || sec == .alerts { refreshPermissions() }
                             } label: {
-                                HStack(spacing: 5) {
+                                HStack(spacing: 4) {
                                     Image(systemName: sec.icon)
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .font(.system(size: 10.5, weight: .semibold))
                                     Text(sec.rawValue)
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .font(.system(size: 10.5, weight: .semibold))
                                     if sec == .about && updateService.hasUpdateAvailable {
                                         Circle()
                                             .fill(Color.green)
                                             .frame(width: 6, height: 6)
                                     }
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5.5)
                                 .background(Capsule().fill(section == sec ? Color.white.opacity(0.18) : Color.clear))
                                 .foregroundStyle(section == sec ? .white : .white.opacity(0.55))
                             }
                             .buttonStyle(.plain)
                         }
-                        Spacer()
+                        Spacer(minLength: 0)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -171,6 +175,8 @@ struct NotchSettingsView: View {
                     switch section {
                     case .modules:
                         modulesView
+                    case .alerts:
+                        alertsSettingsView
                     case .appearance:
                         appearanceView
                     case .shortcuts:
@@ -317,36 +323,6 @@ struct NotchSettingsView: View {
 
                 // Behavior Toggles
                 VStack(spacing: 10) {
-                    toggleRow("Show Notification Popups Under Notch", isOn: Binding(
-                        get: { appState.prefs.showNotificationPopups },
-                        set: { v in appState.updatePreferences { $0.showNotificationPopups = v } }
-                    ))
-                    if appState.prefs.showNotificationPopups {
-                        sliderRow(
-                            title: "Notification Auto-Hide",
-                            valueText: "\(Int(round(appState.prefs.notificationDuration)))s",
-                            value: Binding(
-                                get: { appState.prefs.notificationDuration },
-                                set: { v in appState.updatePreferences { $0.notificationDuration = v } }
-                            ),
-                            range: 2...8
-                        )
-                        toggleRow("Notch-Only Mode (Hide macOS System Popup)", isOn: Binding(
-                            get: { appState.prefs.autoDismissMacBanner },
-                            set: { v in appState.updatePreferences { $0.autoDismissMacBanner = v } }
-                        ))
-                        toggleRow("Zero-Flash DB Mode (works with DND / Banners Off)", isOn: Binding(
-                            get: { appState.prefs.readNotificationDatabase },
-                            set: { v in appState.updatePreferences { $0.readNotificationDatabase = v } }
-                        ))
-                        if appState.prefs.readNotificationDatabase {
-                            Text("For zero macOS banners: grant Full Disk Access, then enable Do Not Disturb or set app Alert Style to None (keep Show in Notification Center ON).")
-                                .font(.system(size: 10))
-                                .foregroundColor(.white.opacity(0.45))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, -4)
-                        }
-                    }
                     toggleRow("Show Network Speed on Hover", isOn: Binding(
                         get: { appState.prefs.showNetworkSpeedOnHover },
                         set: { v in appState.updatePreferences { $0.showNetworkSpeedOnHover = v } }
@@ -390,14 +366,15 @@ struct NotchSettingsView: View {
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
 
                 HStack {
-                    Button("Send Test Notification") {
-                        appState.notificationService.sendTestNotification()
-                        flashHint("Test popup shown under notch")
+                    Button("Configure Alerts & System Popups…") {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            section = .alerts
+                        }
                     }
                     .font(.system(size: 11, weight: .bold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Capsule().fill(Color.cyan.opacity(0.22)))
+                    .background(Capsule().fill(Color.cyan.opacity(0.18)))
                     .foregroundStyle(.cyan)
                     .buttonStyle(.plain)
 
@@ -413,6 +390,252 @@ struct NotchSettingsView: View {
                     .foregroundStyle(.white.opacity(0.85))
                     .buttonStyle(.plain)
                 }
+            }
+            .padding(.horizontal, 18)
+        }
+    }
+
+    // MARK: - 2b. Alerts & System Notification Suppression Tab
+
+    private var alertsSettingsView: some View {
+        let status = notificationService.suppressionStatus
+        let hideSystem = appState.prefs.autoDismissMacBanner
+        let statusAccent: Color = !hideSystem ? .white.opacity(0.6) : (status.isFullySuppressed ? .green : (status == .axInterceptorOnly ? .cyan : .orange))
+
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 12) {
+
+                // Card 1: Complete macOS System Notification Suppression
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Don't Show macOS System Notifications")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundStyle(.white)
+                            Text("Replaces macOS top-right banners & system popups with minimal Notch alerts")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { appState.prefs.autoDismissMacBanner },
+                            set: { v in appState.updatePreferences { $0.autoDismissMacBanner = v } }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                    }
+
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(statusAccent)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(status.shortBadge)
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(statusAccent)
+                        Text("—")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.3))
+                        Text(status.detailDescription)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.045)))
+
+                    if hideSystem && !notificationService.canReadNotificationDB {
+                        HStack {
+                            Text("Full Disk Access enables 100% zero-flash OS-level banner suppression.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.cyan.opacity(0.9))
+                            Spacer()
+                            Button("Grant Full Disk Access") {
+                                notificationService.openFullDiskAccessSettings()
+                            }
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.cyan))
+                            .foregroundStyle(.black)
+                            .buttonStyle(.plain)
+                        }
+                    } else if notificationService.bannerSilencer.hasActiveBackup {
+                        HStack {
+                            Text("Original macOS alert styles are safely backed up and restore automatically when turned off.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.42))
+                            Spacer()
+                            Button("Restore Now") {
+                                appState.updatePreferences { $0.autoDismissMacBanner = false }
+                                notificationService.restoreMacOSBannersManually { _ in
+                                    flashHint("Restored macOS default banners")
+                                }
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.06)))
+
+                // Card 2: Minimal Style, Timing & Sound
+                VStack(spacing: 10) {
+                    toggleRow("Show Alert Popups Under Notch", isOn: Binding(
+                        get: { appState.prefs.showNotificationPopups },
+                        set: { v in appState.updatePreferences { $0.showNotificationPopups = v } }
+                    ))
+
+                    toggleRow("Quiet Mode (Collect Silently Without Popups)", isOn: Binding(
+                        get: { appState.prefs.quietCollectNotifications },
+                        set: { v in appState.updatePreferences { $0.quietCollectNotifications = v } }
+                    ))
+
+                    HStack {
+                        Text("Presentation Style")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { NotchAlertStyle(rawValue: appState.prefs.notificationStyle) ?? .minimalCard },
+                            set: { v in appState.updatePreferences { $0.notificationStyle = v.rawValue } }
+                        )) {
+                            ForEach(NotchAlertStyle.allCases) { st in
+                                Text(st.title).tag(st)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
+                    }
+
+                    HStack {
+                        Text("Alert Chime")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { NotchAlertSound(rawValue: appState.prefs.notificationSound) ?? .glassChime },
+                            set: { v in appState.updatePreferences { $0.notificationSound = v.rawValue } }
+                        )) {
+                            ForEach(NotchAlertSound.allCases) { snd in
+                                Text(snd.title).tag(snd)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
+                    }
+
+                    sliderRow(
+                        title: "Auto-Hide Duration",
+                        valueText: String(format: "%.1fs", appState.prefs.notificationDuration),
+                        value: Binding(
+                            get: { appState.prefs.notificationDuration },
+                            set: { v in appState.updatePreferences { $0.notificationDuration = v } }
+                        ),
+                        range: 2.0...10.0
+                    )
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.06)))
+
+                // Card 3: All Notification & Application Alert Categories
+                VStack(alignment: .leading, spacing: 9) {
+                    Text("COVERAGE")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.4))
+
+                    toggleRow("Messages, Mail & External App Alerts", isOn: Binding(
+                        get: { appState.prefs.coverChatAndApps },
+                        set: { v in appState.updatePreferences { $0.coverChatAndApps = v } }
+                    ))
+                    toggleRow("Auto-Detect 2FA Codes (1-Click Copy)", isOn: Binding(
+                        get: { appState.prefs.detectVerificationCodes },
+                        set: { v in appState.updatePreferences { $0.detectVerificationCodes = v } }
+                    ))
+                    toggleRow("macOS System Notifications (Storage, Updates, Security)", isOn: Binding(
+                        get: { appState.prefs.coverSystemNotifications },
+                        set: { v in appState.updatePreferences { $0.coverSystemNotifications = v } }
+                    ))
+                    toggleRow("Hardware & Power Alerts (Battery, Drives, Audio, Thermal)", isOn: Binding(
+                        get: { appState.prefs.coverHardwareAlerts },
+                        set: { v in appState.updatePreferences { $0.coverHardwareAlerts = v } }
+                    ))
+                    toggleRow("NotchPulse App Alerts (VPN, Audio Studio, Updates)", isOn: Binding(
+                        get: { appState.prefs.coverInternalAppAlerts },
+                        set: { v in appState.updatePreferences { $0.coverInternalAppAlerts = v } }
+                    ))
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.06)))
+
+                // Muted Apps (if any)
+                if !notificationService.mutedBundleIDs.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("MUTED IN NOTCH")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.4))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(notificationService.mutedBundleIDs).sorted(), id: \.self) { key in
+                                    Button {
+                                        notificationService.unmuteApp(key: key)
+                                        flashHint("Unmuted \(key)")
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(key.split(separator: ".").last.map(String.init) ?? key)
+                                                .font(.system(size: 10.5, weight: .medium))
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.white.opacity(0.45))
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                                        .foregroundStyle(.white.opacity(0.85))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.05)))
+                }
+
+                // Live Preview Row
+                HStack(spacing: 6) {
+                    Text("Preview:")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+
+                    ForEach([AlertKind.message, .verification, .system, .appAlert]) { kind in
+                        Button {
+                            notificationService.sendTestNotification(kind: kind)
+                            flashHint("Sent \(kind.badgeLabel.lowercased()) preview")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: kind.sfSymbol)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(kind.rawValue)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.white.opacity(0.09)))
+                            .foregroundStyle(.white.opacity(0.9))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                .padding(.bottom, 4)
             }
             .padding(.horizontal, 18)
         }

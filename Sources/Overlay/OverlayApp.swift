@@ -14,10 +14,11 @@ struct OverlayMain {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appState: AppState!
     private var notchController: NotchWindowController!
     private var statusItem: NSStatusItem!
+    private var hideSystemBannersMenuItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         appState = AppState()
@@ -70,8 +71,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
         menu.addItem(NSMenuItem(title: "Toggle NotchPulse (⌥Space)", action: #selector(toggleNotch), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Toggle Top-Right System HUD", action: #selector(toggleSystemHUD), keyEquivalent: ""))
+        hideSystemBannersMenuItem = NSMenuItem(title: "Don't Show System Notifications", action: #selector(toggleHideSystemNotifications), keyEquivalent: "")
+        menu.addItem(hideSystemBannersMenuItem)
         menu.addItem(NSMenuItem(title: "Pin / Unpin Notch", action: #selector(togglePin), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "PairPlay Audio Studio…", action: #selector(openPairPlayStudio), keyEquivalent: ""))
@@ -81,6 +85,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit NotchPulse", action: #selector(quitApp), keyEquivalent: "q"))
         statusItem.menu = menu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        hideSystemBannersMenuItem?.state = appState.prefs.autoDismissMacBanner ? .on : .off
+    }
+
+    @objc private func toggleHideSystemNotifications() {
+        let next = !appState.prefs.autoDismissMacBanner
+        appState.updatePreferences { $0.autoDismissMacBanner = next }
     }
 
     @objc private func toggleNotch() {
@@ -120,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() {
+        appState.notificationService.restoreSystemBannersBeforeQuitIfNeeded()
         NSApplication.shared.terminate(nil)
     }
 

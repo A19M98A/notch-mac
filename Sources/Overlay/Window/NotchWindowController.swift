@@ -240,12 +240,19 @@ final class NotchWindowController: NSWindowController {
 
         let state = appState.displayState
         let hasTimerAlarm = appState.timerService.isAlarmRinging && state != .expanded
-        let hasNotifPopup = (appState.notificationService.activePopup != nil || hasTimerAlarm) && state != .expanded
+        let activePopup = appState.notificationService.activePopup
+        let hasNotifPopup = (activePopup != nil || hasTimerAlarm) && state != .expanded
         let activeW: CGFloat
         let activeH: CGFloat
         if hasNotifPopup {
-            activeW = 410
-            activeH = CGFloat(appState.prefs.idleHeight) + (appState.notificationService.isReplying ? 148 : 112)
+            let isCompact = !hasTimerAlarm &&
+                !appState.notificationService.isReplying &&
+                ((activePopup?.isCompactToast == true) || appState.notificationService.alertStyle == .compactPill) &&
+                activePopup?.verificationCode == nil &&
+                (activePopup?.customActions.isEmpty ?? true)
+            activeW = 406
+            let popupBodyH: CGFloat = appState.notificationService.isReplying ? 156 : (isCompact ? 56 : 114)
+            activeH = CGFloat(appState.prefs.idleHeight) + popupBodyH
         } else {
             switch state {
             case .idle:

@@ -12,8 +12,6 @@ struct NotchRootView: View {
     @EnvironmentObject var timerService: TimerService
     @EnvironmentObject var systemMonitor: SystemMonitorService
 
-    @State private var alarmPulse: Bool = false
-
     private var activeMediaColor: Color {
         if let hex = mediaService.activeSession?.accentHex {
             let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
@@ -111,265 +109,31 @@ struct NotchRootView: View {
                 }
             }
 
-            // Persistent Timer Alarm Popup (stays until user reacts with Stop / +5m / Restart!)
+            // Persistent Timer Alarm Popup (stays until user reacts with Stop / +5m / Restart)
             if timerService.isAlarmRinging && appState.displayState != .expanded {
-                timerAlarmPopupCard
-                    .padding(.top, 8)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.90, anchor: .top)),
-                        removal: .move(edge: .top).combined(with: .opacity)
-                    ))
-            } else if let notif = notificationService.activePopup, appState.displayState != .expanded {
-                // Under-Notch Notification Popup (auto-disappears after 3s unless hovered or replying)
-                notificationPopupCard(notif)
+                NotchTimerAlarmCardView(backgroundOpacity: appState.prefs.notchOpacity)
                     .padding(.top, 8)
                     .transition(.asymmetric(
                         insertion: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.92, anchor: .top)),
+                        removal: .move(edge: .top).combined(with: .opacity)
+                    ))
+            } else if let notif = notificationService.activePopup, appState.displayState != .expanded {
+                // Minimal Under-Notch Alert / Notification Card or Compact Pill
+                NotchAlertPopupView(notif: notif, backgroundOpacity: appState.prefs.notchOpacity)
+                    .padding(.top, 8)
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94, anchor: .top)),
                         removal: .move(edge: .top).combined(with: .opacity)
                     ))
             }
 
             Spacer(minLength: 0)
         }
-        .animation(.spring(response: 0.30, dampingFraction: 0.80), value: notificationService.activePopup?.id)
-        .animation(.spring(response: 0.30, dampingFraction: 0.80), value: timerService.isAlarmRinging)
-        .animation(.spring(response: 0.25, dampingFraction: 0.82), value: notificationService.isReplying)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: notificationService.activePopup?.id)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: timerService.isAlarmRinging)
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: notificationService.isReplying)
         .frame(width: NotchWindowController.windowWidth, height: NotchWindowController.windowHeight, alignment: .top)
         .preferredColorScheme(.dark)
-    }
-
-    // MARK: - Persistent Timer Alarm Popup (Requires User Reaction + Pulsing Glow Effect)
-
-    private var timerAlarmPopupCard: some View {
-        let cardShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-
-        return HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(Color.orange.opacity(alarmPulse ? 0.38 : 0.16))
-                    .frame(width: 38, height: 38)
-                    .scaleEffect(alarmPulse ? 1.15 : 0.95)
-                Image(systemName: "bell.and.waves.left.and.right.fill")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.orange)
-                    .rotationEffect(.degrees(alarmPulse ? 10 : -10))
-            }
-            .animation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true), value: alarmPulse)
-            .onAppear { alarmPulse = true }
-            .onDisappear { alarmPulse = false }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Time's Up!")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                Text("\(timerService.label) finished")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.orange.opacity(0.9))
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 6) {
-                Button {
-                    timerService.snooze(minutes: 5)
-                } label: {
-                    Text("+5m")
-                        .font(.system(size: 10, weight: .bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.white.opacity(0.14)))
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    timerService.restartTimer()
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.cyan)
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.cyan.opacity(0.20)))
-                }
-                .buttonStyle(.plain)
-                .help("Restart Timer")
-
-                Button {
-                    timerService.dismissAlarm()
-                } label: {
-                    Text("Stop")
-                        .font(.system(size: 11, weight: .bold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.orange))
-                        .foregroundStyle(.black)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(width: 386)
-        .background(
-            cardShape
-                .fill(.ultraThinMaterial)
-                .overlay(cardShape.fill(Color.black.opacity(appState.prefs.notchOpacity)))
-                .overlay(
-                    cardShape.stroke(
-                        LinearGradient(
-                            colors: [Color.orange.opacity(alarmPulse ? 0.85 : 0.35), Color.yellow.opacity(0.25)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.5
-                    )
-                )
-                .shadow(color: Color.orange.opacity(alarmPulse ? 0.45 : 0.18), radius: 16, y: 4)
-        )
-    }
-
-    // MARK: - Under-Notch Notification Popup
-
-    private func notificationPopupCard(_ notif: CapturedNotification) -> some View {
-        let cardShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-
-        return VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                // App icon
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
-                    if let icon = notif.appIcon {
-                        Image(nsImage: icon)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 28, height: 28)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    } else {
-                        Image(systemName: "bell.badge.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.cyan)
-                    }
-                }
-                .frame(width: 34, height: 34)
-
-                // Title & Message Body (tap to open conversation)
-                Button {
-                    notificationService.openSourceApp(notif)
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text(notif.title)
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            Text("· \(notif.appName)")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.5))
-                                .lineLimit(1)
-                        }
-                        if !notif.body.isEmpty {
-                            Text(notif.body)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.82))
-                                .lineLimit(2)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                // Quick Reaction Pills: Reply, Read, Dismiss
-                HStack(spacing: 5) {
-                    Button {
-                        notificationService.beginReply()
-                    } label: {
-                        Image(systemName: "arrowshape.turn.up.left.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.cyan)
-                            .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.cyan.opacity(0.20)))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Reply")
-
-                    Button {
-                        notificationService.markAsRead(notif)
-                    } label: {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.green)
-                            .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.green.opacity(0.20)))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Mark as Read")
-
-                    Button {
-                        notificationService.dismissPopup(alsoDismissSystemBanner: true)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.6))
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(Color.white.opacity(0.09)))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Dismiss")
-                }
-            }
-
-            // Inline Quick-Reply Composer (expands smoothly when Reply is clicked)
-            if notificationService.isReplying {
-                HStack(spacing: 8) {
-                    TextField("Reply to \(notif.title)…", text: $notificationService.replyText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.55)))
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
-                        .onSubmit {
-                            notificationService.sendReply(for: notif, message: notificationService.replyText)
-                        }
-
-                    Button {
-                        notificationService.sendReply(for: notif, message: notificationService.replyText)
-                    } label: {
-                        Image(systemName: "paperplane.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.black)
-                            .frame(width: 28, height: 28)
-                            .background(Circle().fill(Color.cyan))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(notificationService.replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(width: 386)
-        .background(
-            cardShape
-                .fill(.ultraThinMaterial)
-                .overlay(cardShape.fill(Color.black.opacity(appState.prefs.notchOpacity)))
-                .overlay(
-                    cardShape.stroke(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.20), Color.white.opacity(0.06)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
-                )
-                .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
-        )
     }
 
     // MARK: - Stage 1: Very Slim Idle Strip (Minimal Dots Only)
@@ -406,7 +170,13 @@ struct NotchRootView: View {
                     .frame(width: 5, height: 5)
             }
 
-            if !(appState.prefs.showVPNDotInIdle && vpnService.liveStatus.connected) && !mediaService.track.isPlaying && !timerService.isActiveInNotch && !pairPlay.isActive && !virtualMic.isActive {
+            if notificationService.unreadCount > 0 {
+                Circle()
+                    .fill(Color.cyan.opacity(0.85))
+                    .frame(width: 4.5, height: 4.5)
+            }
+
+            if !(appState.prefs.showVPNDotInIdle && vpnService.liveStatus.connected) && !mediaService.track.isPlaying && !timerService.isActiveInNotch && !pairPlay.isActive && !virtualMic.isActive && notificationService.unreadCount == 0 {
                 Capsule()
                     .fill(Color.white.opacity(0.28))
                     .frame(width: 24, height: 3)
@@ -596,7 +366,8 @@ struct NotchRootView: View {
                             NotchTabPillButton(
                                 title: tab.rawValue,
                                 symbol: tab.sfSymbol,
-                                isSelected: appState.selectedTab == tab
+                                isSelected: appState.selectedTab == tab,
+                                showBadgeDot: tab == .notifications && notificationService.unreadCount > 0
                             ) {
                                 withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
                                     appState.selectedTab = tab

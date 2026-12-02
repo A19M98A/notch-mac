@@ -61,9 +61,17 @@ struct NotchPreferences: Codable, Equatable {
     var showVolumeHUD: Bool = true
     var showVPNDotInIdle: Bool = true
     var showNotificationPopups: Bool = true
-    var notificationDuration: Double = 3.0
+    var quietCollectNotifications: Bool = false
+    var notificationDuration: Double = 3.8
+    var notificationStyle: String = NotchAlertStyle.minimalCard.rawValue
+    var notificationSound: String = NotchAlertSound.glassChime.rawValue
     var autoDismissMacBanner: Bool = true
     var readNotificationDatabase: Bool = true
+    var detectVerificationCodes: Bool = true
+    var coverChatAndApps: Bool = true
+    var coverSystemNotifications: Bool = true
+    var coverHardwareAlerts: Bool = true
+    var coverInternalAppAlerts: Bool = true
     var clipboardLimit: Int = 100
     var autoSwitchSystemMic: Bool = true
     var launchAtLogin: Bool = false
@@ -83,9 +91,17 @@ struct NotchPreferences: Codable, Equatable {
         showVolumeHUD = try c.decodeIfPresent(Bool.self, forKey: .showVolumeHUD) ?? true
         showVPNDotInIdle = try c.decodeIfPresent(Bool.self, forKey: .showVPNDotInIdle) ?? true
         showNotificationPopups = try c.decodeIfPresent(Bool.self, forKey: .showNotificationPopups) ?? true
-        notificationDuration = try c.decodeIfPresent(Double.self, forKey: .notificationDuration) ?? 3.0
+        quietCollectNotifications = try c.decodeIfPresent(Bool.self, forKey: .quietCollectNotifications) ?? false
+        notificationDuration = try c.decodeIfPresent(Double.self, forKey: .notificationDuration) ?? 3.8
+        notificationStyle = try c.decodeIfPresent(String.self, forKey: .notificationStyle) ?? NotchAlertStyle.minimalCard.rawValue
+        notificationSound = try c.decodeIfPresent(String.self, forKey: .notificationSound) ?? NotchAlertSound.glassChime.rawValue
         autoDismissMacBanner = try c.decodeIfPresent(Bool.self, forKey: .autoDismissMacBanner) ?? true
         readNotificationDatabase = try c.decodeIfPresent(Bool.self, forKey: .readNotificationDatabase) ?? true
+        detectVerificationCodes = try c.decodeIfPresent(Bool.self, forKey: .detectVerificationCodes) ?? true
+        coverChatAndApps = try c.decodeIfPresent(Bool.self, forKey: .coverChatAndApps) ?? true
+        coverSystemNotifications = try c.decodeIfPresent(Bool.self, forKey: .coverSystemNotifications) ?? true
+        coverHardwareAlerts = try c.decodeIfPresent(Bool.self, forKey: .coverHardwareAlerts) ?? true
+        coverInternalAppAlerts = try c.decodeIfPresent(Bool.self, forKey: .coverInternalAppAlerts) ?? true
         clipboardLimit = try c.decodeIfPresent(Int.self, forKey: .clipboardLimit) ?? 100
         autoSwitchSystemMic = try c.decodeIfPresent(Bool.self, forKey: .autoSwitchSystemMic) ?? true
         launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
@@ -130,6 +146,12 @@ final class AppState: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var hudDismissWorkItem: DispatchWorkItem?
+    private var alertsBaselineReady = false
+    private var prevAudioDeviceID: UInt32 = 0
+    private var prevVPNConnected: Bool = false
+    private var prevPairPlayActive: Bool = false
+    private var prevVirtualMicActive: Bool = false
+    private var alertedUpdateVersion: String? = nil
 
     init() {
         pairPlayService.systemAudio = systemAudio
@@ -171,7 +193,147 @@ final class AppState: ObservableObject {
             }
             .store(in: &cancellables)
 
+        installUnifiedAlertBridges()
         syncActivePollingState()
+    }
+
+    private func installUnifiedAlertBridges() {
+        // Settle initial hardware & service baselines after 2.2s so launch checks never produce startup toast noise
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            guard let self else { return }
+            self.prevAudioDeviceID = self.systemAudio.defaultOutputDeviceID
+            self.prevVPNConnected = self.vpnService.liveStatus.connected
+            self.prevPairPlayActive = self.pairPlayService.isActive
+            self.prevVirtualMicActive = self.virtualMicService.isActive
+            self.alertsBaselineReady = true
+        }
+
+        systemAudio.$defaultOutputDeviceID
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] newID in
+                guard let self, self.alertsBaselineReady, newID != 0, newID != self.prevAudioDeviceID else { return }
+                self.prevAudioDeviceID = newID
+                if let dev = self.systemAudio.outputDevices.first(where: { $0.id == newID }) {
+                    self.notificationService.postHardwareSystemAlert(
+                        title: dev.name,
+                        body: "Audio output active",
+                        sfSymbol: dev.sfSymbol,
+                        severity: .info,
+                        compact: true,
+                        dedupeID: "audio-out-\(dev.uid)"
+                    )
+                }
+            }
+            .store(in: &cancellables)
+
+        vpnService.$liveStatus
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                guard let self, self.alertsBaselineReady else { return }
+                if status.connected != self.prevVPNConnected {
+                    self.prevVPNConnected = status.connected
+                    if status.connected {
+                        self.notificationService.postAppAlert(
+                            title: "VPN Connected",
+                            body: status.providerLabel,
+                            sfSymbol: "lock.shield.fill",
+                            severity: .success,
+                            compact: true,
+                            dedupeID: "vpn-connected-\(status.providerLabel)"
+                        )
+                    } else {
+                        self.notificationService.postAppAlert(
+                            title: "VPN Disconnected",
+                            body: "Direct connection active",
+                            sfSymbol: "shield.slash.fill",
+                            severity: .neutral,
+                            compact: true,
+                            dedupeID: "vpn-disconnected"
+                        )
+                    }
+                }
+            }
+            .store(in: &cancellables)
+
+        vpnService.$feedbackMessage
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] msg in
+                guard let self, self.alertsBaselineReady,
+                      let msg, !msg.isEmpty, self.vpnService.feedbackIsError else { return }
+                self.notificationService.postAppAlert(
+                    title: "VPN Error",
+                    body: msg,
+                    sfSymbol: "exclamationmark.shield.fill",
+                    severity: .critical,
+                    compact: false,
+                    dedupeID: "vpn-err-\(msg)"
+                )
+            }
+            .store(in: &cancellables)
+
+        pairPlayService.$isActive
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                guard let self, self.alertsBaselineReady, active != self.prevPairPlayActive else { return }
+                self.prevPairPlayActive = active
+                if active {
+                    self.notificationService.postAppAlert(
+                        title: "PairPlay Active",
+                        body: "Multi-output audio streaming enabled",
+                        sfSymbol: "person.2.wave.2.fill",
+                        severity: .info,
+                        compact: true,
+                        dedupeID: "pairplay-on"
+                    )
+                }
+            }
+            .store(in: &cancellables)
+
+        virtualMicService.$isActive
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                guard let self, self.alertsBaselineReady, active != self.prevVirtualMicActive else { return }
+                self.prevVirtualMicActive = active
+                if active {
+                    self.notificationService.postAppAlert(
+                        title: "Virtual Mic Active",
+                        body: "Live DSP voice routing enabled",
+                        sfSymbol: "mic.and.signal.meter.fill",
+                        severity: .info,
+                        compact: true,
+                        dedupeID: "vmic-on"
+                    )
+                }
+            }
+            .store(in: &cancellables)
+
+        updateService.$state
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                guard let self, case .available(let release) = state else { return }
+                guard self.alertedUpdateVersion != release.version else { return }
+                self.alertedUpdateVersion = release.version
+                let action = NotificationActionItem(
+                    title: "View Update",
+                    isProminent: true
+                ) { [weak self] in
+                    guard let self else { return }
+                    SettingsWindowController.show(appState: self)
+                }
+                self.notificationService.postAppAlert(
+                    title: "Update Available · v\(release.version)",
+                    body: release.isPrerelease ? "New pre-release build is ready" : "A newer version of NotchPulse is ready",
+                    sfSymbol: "sparkles",
+                    severity: .info,
+                    compact: false,
+                    dedupeID: "update-\(release.version)",
+                    actions: [action]
+                )
+            }
+            .store(in: &cancellables)
     }
 
     private func syncActivePollingState() {
@@ -222,9 +384,17 @@ final class AppState: ObservableObject {
         clipboardService.setMaxItems(prefs.clipboardLimit)
         inputAudio.autoSwitchSystemMic = prefs.autoSwitchSystemMic
         notificationService.enabled = prefs.showNotificationPopups
+        notificationService.quietCollectMode = prefs.quietCollectNotifications
         notificationService.popupDuration = prefs.notificationDuration
-        notificationService.autoDismissMacBanner = prefs.autoDismissMacBanner
+        notificationService.alertStyle = NotchAlertStyle(rawValue: prefs.notificationStyle) ?? .minimalCard
+        notificationService.alertSound = NotchAlertSound(rawValue: prefs.notificationSound) ?? .glassChime
+        notificationService.detectVerificationCodes = prefs.detectVerificationCodes
+        notificationService.coverChatAndApps = prefs.coverChatAndApps
+        notificationService.coverSystemNotifications = prefs.coverSystemNotifications
+        notificationService.coverHardwareAlerts = prefs.coverHardwareAlerts
+        notificationService.coverInternalAppAlerts = prefs.coverInternalAppAlerts
         notificationService.readNotificationDatabase = prefs.readNotificationDatabase
+        notificationService.autoDismissMacBanner = prefs.autoDismissMacBanner
         updateService.channel = UpdateChannel(rawValue: prefs.updateChannel) ?? .stable
         updateLaunchAgent(enabled: prefs.launchAtLogin)
     }
