@@ -60,6 +60,9 @@ struct NotchPreferences: Codable, Equatable {
     var showNetworkSpeedOnHover: Bool = true
     var showVolumeHUD: Bool = true
     var showVPNDotInIdle: Bool = true
+    var hideIdleStrip: Bool = false
+    var disableMouseTrigger: Bool = false
+    var hideInFullscreen: Bool = false
     var showNotificationPopups: Bool = true
     var quietCollectNotifications: Bool = false
     var notificationDuration: Double = 3.8
@@ -90,6 +93,9 @@ struct NotchPreferences: Codable, Equatable {
         showNetworkSpeedOnHover = try c.decodeIfPresent(Bool.self, forKey: .showNetworkSpeedOnHover) ?? true
         showVolumeHUD = try c.decodeIfPresent(Bool.self, forKey: .showVolumeHUD) ?? true
         showVPNDotInIdle = try c.decodeIfPresent(Bool.self, forKey: .showVPNDotInIdle) ?? true
+        hideIdleStrip = try c.decodeIfPresent(Bool.self, forKey: .hideIdleStrip) ?? false
+        disableMouseTrigger = try c.decodeIfPresent(Bool.self, forKey: .disableMouseTrigger) ?? false
+        hideInFullscreen = try c.decodeIfPresent(Bool.self, forKey: .hideInFullscreen) ?? false
         showNotificationPopups = try c.decodeIfPresent(Bool.self, forKey: .showNotificationPopups) ?? true
         quietCollectNotifications = try c.decodeIfPresent(Bool.self, forKey: .quietCollectNotifications) ?? false
         notificationDuration = try c.decodeIfPresent(Double.self, forKey: .notificationDuration) ?? 3.8
@@ -112,12 +118,17 @@ struct NotchPreferences: Codable, Equatable {
 final class AppState: ObservableObject {
     @Published var displayState: NotchDisplayState = .idle
     @Published var isPinned: Bool = false
+    @Published var isManuallyHidden: Bool = false
+    @Published var isFullscreenAppActive: Bool = false
     @Published var selectedTab: NotchTab = .media
     @Published var enabledTabs: Set<NotchTab> = Set(NotchTab.allCases)
     @Published var prefs = NotchPreferences()
     @Published var showVolumeHUD: Bool = false
 
     var isExpanded: Bool { displayState == .expanded }
+    var isOverlaySuppressed: Bool {
+        isManuallyHidden || (prefs.hideInFullscreen && isFullscreenAppActive)
+    }
 
     var visibleTabs: [NotchTab] {
         let filtered = NotchTab.allCases.filter { enabledTabs.contains($0) }
@@ -512,7 +523,29 @@ final class AppState: ObservableObject {
         }
     }
 
+    func setManuallyHidden(_ hidden: Bool) {
+        if hidden {
+            isPinned = false
+            showVolumeHUD = false
+            if displayState != .idle {
+                displayState = .idle
+            }
+            notificationService.dismissAllPopups()
+        }
+        isManuallyHidden = hidden
+    }
+
+    func toggleManualHide() {
+        setManuallyHidden(!isManuallyHidden)
+    }
+
     func toggleFromHotkey() {
+        if isManuallyHidden {
+            isManuallyHidden = false
+            isPinned = true
+            setDisplayState(.expanded)
+            return
+        }
         if displayState == .expanded {
             isPinned = false
             withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
@@ -525,7 +558,7 @@ final class AppState: ObservableObject {
     }
 
     private func triggerVolumeHUD() {
-        guard prefs.showVolumeHUD, displayState != .expanded else { return }
+        guard prefs.showVolumeHUD, displayState != .expanded, !isOverlaySuppressed else { return }
         withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
             showVolumeHUD = true
         }

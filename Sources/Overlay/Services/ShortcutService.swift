@@ -6,6 +6,7 @@ import Combine
 
 enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
     case toggleNotch
+    case toggleHideNotch
     case toggleSystemHUD
     case togglePin
     case tabMedia
@@ -30,6 +31,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
     var title: String {
         switch self {
         case .toggleNotch: return "Toggle Notch Panel"
+        case .toggleHideNotch: return "Hide / Show Notch Completely"
         case .toggleSystemHUD: return "Toggle Top-Right System HUD"
         case .togglePin: return "Pin / Unpin Notch"
         case .tabMedia: return "Media Tab"
@@ -49,7 +51,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
 
     var category: String {
         switch self {
-        case .toggleNotch, .toggleSystemHUD, .togglePin:
+        case .toggleNotch, .toggleHideNotch, .toggleSystemHUD, .togglePin:
             return "Main Controls"
         case .tabMedia, .tabMixer, .tabOutput, .tabMic, .tabVPN, .tabTimer, .tabClipboard, .tabNotifications, .tabMonitor:
             return "Notch Tabs"
@@ -61,6 +63,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Codable {
     var sfSymbol: String {
         switch self {
         case .toggleNotch: return "menubar.rectangle"
+        case .toggleHideNotch: return "eye.slash"
         case .toggleSystemHUD: return "pip.fill"
         case .togglePin: return "pin.fill"
         case .tabMedia: return NotchTab.media.sfSymbol

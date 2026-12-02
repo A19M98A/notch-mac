@@ -44,10 +44,14 @@ struct NotchRootView: View {
         }
     }
 
+    private var shouldHideIdleStrip: Bool {
+        effectiveState == .idle && appState.prefs.hideIdleStrip
+    }
+
     private var notchHeight: CGFloat {
         switch effectiveState {
         case .idle:
-            return CGFloat(appState.prefs.idleHeight)
+            return shouldHideIdleStrip ? 2 : CGFloat(appState.prefs.idleHeight)
         case .peek:
             return NotchWindowController.peekHeight
         case .expanded:
@@ -63,29 +67,33 @@ struct NotchRootView: View {
             let bgOpacity = effectiveState == .expanded ? appState.prefs.notchOpacity : min(0.92, appState.prefs.notchOpacity + 0.08)
 
             ZStack(alignment: .top) {
-                shape
-                    .fill(.ultraThinMaterial)
-                    .overlay(
-                        shape.fill(Color.black.opacity(bgOpacity))
-                    )
-                    .overlay(
-                        shape.stroke(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.18), Color.white.opacity(0.06)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
+                if !shouldHideIdleStrip {
+                    shape
+                        .fill(.ultraThinMaterial)
+                        .overlay(
+                            shape.fill(Color.black.opacity(bgOpacity))
                         )
-                    )
-                    .shadow(color: .black.opacity(effectiveState == .expanded ? 0.45 : 0.28), radius: effectiveState == .expanded ? 20 : 6, y: 4)
+                        .overlay(
+                            shape.stroke(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.18), Color.white.opacity(0.06)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1
+                            )
+                        )
+                        .shadow(color: .black.opacity(effectiveState == .expanded ? 0.45 : 0.28), radius: effectiveState == .expanded ? 20 : 6, y: 4)
+                }
 
                 switch effectiveState {
                 case .idle:
-                    idleContent
-                        .padding(.horizontal, 14)
-                        .frame(height: CGFloat(appState.prefs.idleHeight))
-                        .transition(.opacity)
+                    if !shouldHideIdleStrip {
+                        idleContent
+                            .padding(.horizontal, 14)
+                            .frame(height: CGFloat(appState.prefs.idleHeight))
+                            .transition(.opacity)
+                    }
                 case .peek:
                     collapsedContent
                         .padding(.horizontal, 16)
@@ -103,8 +111,9 @@ struct NotchRootView: View {
             }
             .frame(width: notchWidth, height: notchHeight)
             .animation(.spring(response: 0.28, dampingFraction: 0.82), value: effectiveState)
+            .animation(.easeInOut(duration: 0.18), value: shouldHideIdleStrip)
             .onTapGesture {
-                if appState.displayState != .expanded {
+                if !shouldHideIdleStrip && appState.displayState != .expanded {
                     appState.setDisplayState(.expanded)
                 }
             }
@@ -409,6 +418,14 @@ struct NotchRootView: View {
                         appState.togglePin()
                     }
                     .help(appState.isPinned ? "Unpin notch" : "Pin notch open (⌥Space)")
+
+                    NotchIconCircleButton(
+                        symbol: "eye.slash",
+                        iconSize: 10
+                    ) {
+                        appState.setManuallyHidden(true)
+                    }
+                    .help("Hide Notch completely (including idle strip) — press ⌥Space or click Menu Bar icon to restore")
                 }
             }
 

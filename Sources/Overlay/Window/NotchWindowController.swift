@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import SwiftUI
 import Combine
 
@@ -22,6 +23,8 @@ final class NotchWindowController: NSWindowController {
     private var localMouseMonitor: Any?
     private var collapseWorkItem: DispatchWorkItem?
     private var dragExpandWorkItem: DispatchWorkItem?
+    private var fullscreenPollTimer: Timer?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var cancellables = Set<AnyCancellable>()
 
     static let windowWidth: CGFloat = 680
@@ -87,6 +90,8 @@ final class NotchWindowController: NSWindowController {
         installMouseMonitors()
         observeScreenChanges()
         observeExpandState()
+        installFullscreenObservers()
+        syncWindowBehaviorAndVisibility()
     }
 
     required init?(coder: NSCoder) {
@@ -94,6 +99,10 @@ final class NotchWindowController: NSWindowController {
     }
 
     deinit {
+        fullscreenPollTimer?.invalidate()
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
         if let m = globalMouseMonitor { NSEvent.removeMonitor(m) }
         if let m = localMouseMonitor { NSEvent.removeMonitor(m) }
     }
@@ -138,6 +147,157 @@ final class NotchWindowController: NSWindowController {
                 }
             }
             .store(in: &cancellables)
+
+        Publishers.CombineLatest3(
+            appState.$prefs.map(\.hideInFullscreen).removeDuplicates(),
+            appState.$isManuallyHidden.removeDuplicates(),
+            appState.$isFullscreenAppActive.removeDuplicates()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _, _ in
+            self?.syncFullscreenPollingTimer()
+            self?.syncWindowBehaviorAndVisibility()
+        }
+        .store(in: &cancellables)
+
+        appState.$prefs
+            .map(\.disableMouseTrigger)
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] disabled in
+                guard let self, let window = self.window else { return }
+                if disabled && self.appState.displayState == .idle && self.appState.notificationService.activePopup == nil {
+                    window.ignoresMouseEvents = true
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - Fullscreen App Detection & Window Visibility
+
+    private func installFullscreenObservers() {
+        let wsNC = NSWorkspace.shared.notificationCenter
+        let appObs = wsNC.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshFullscreenState()
+        }
+        let spaceObs = wsNC.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshFullscreenState()
+        }
+        workspaceObservers = [appObs, spaceObs]
+        syncFullscreenPollingTimer()
+        refreshFullscreenState()
+    }
+
+    private func syncFullscreenPollingTimer() {
+        if appState.prefs.hideInFullscreen {
+            if fullscreenPollTimer == nil {
+                fullscreenPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    self?.refreshFullscreenState()
+                }
+                fullscreenPollTimer?.tolerance = 0.25
+            }
+        } else {
+            fullscreenPollTimer?.invalidate()
+            fullscreenPollTimer = nil
+            if appState.isFullscreenAppActive {
+                appState.isFullscreenAppActive = false
+            }
+        }
+    }
+
+    private func refreshFullscreenState() {
+        guard appState.prefs.hideInFullscreen else {
+            if appState.isFullscreenAppActive {
+                appState.isFullscreenAppActive = false
+            }
+            return
+        }
+        let isFS = detectFrontmostAppFullscreen()
+        if appState.isFullscreenAppActive != isFS {
+            appState.isFullscreenAppActive = isFS
+        }
+    }
+
+    private func detectFrontmostAppFullscreen() -> Bool {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
+        let bid = frontApp.bundleIdentifier ?? ""
+        if bid == Bundle.main.bundleIdentifier || bid == "com.apple.finder" || bid == "com.apple.loginwindow" {
+            return false
+        }
+
+        let pid = frontApp.processIdentifier
+
+        // 1. Native Accessibility AXFullScreen check (instant & exact when Accessibility is granted)
+        if AXIsProcessTrusted() {
+            let appElem = AXUIElementCreateApplication(pid)
+            var focusedWinRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+               let focusedWin = focusedWinRef {
+                var fsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(focusedWin as! AXUIElement, "AXFullScreen" as CFString, &fsRef) == .success,
+                   let isFS = fsRef as? Bool, isFS {
+                    return true
+                }
+            }
+        }
+
+        // 2. WindowServer bounds check (detects both native macOS Fullscreen Spaces AND borderless fullscreen video/games without needing AX)
+        guard let targetScreen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            return false
+        }
+        let screenFrame = targetScreen.frame
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+
+        for info in infoList {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.05 else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else { continue }
+
+            // Normal maximized windows stay shorter than full screen height due to the menu bar;
+            // fullscreen windows cover the full display height & width.
+            if bounds.width >= screenFrame.width - 2 && bounds.height >= screenFrame.height - 2 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func syncWindowBehaviorAndVisibility() {
+        guard let window else { return }
+
+        var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        if !appState.prefs.hideInFullscreen {
+            behavior.insert(.fullScreenAuxiliary)
+        }
+        if window.collectionBehavior != behavior {
+            window.collectionBehavior = behavior
+        }
+
+        if appState.isOverlaySuppressed {
+            collapseWorkItem?.cancel()
+            collapseWorkItem = nil
+            cancelPendingFileDragOpen()
+            if appState.displayState != .idle {
+                appState.isPinned = false
+                appState.displayState = .idle
+            }
+            window.ignoresMouseEvents = true
+            if window.isVisible {
+                window.orderOut(nil)
+            }
+        } else {
+            if !window.isVisible {
+                positionAtTopCenter()
+                window.orderFrontRegardless()
+            }
+        }
     }
 
     private func installMouseMonitors() {
@@ -166,8 +326,31 @@ final class NotchWindowController: NSWindowController {
 
     private func handleMouseEvent(_ event: NSEvent) {
         guard let window else { return }
+
+        // Completely ignore mouse while manually hidden or suppressed in fullscreen mode
+        if appState.isOverlaySuppressed {
+            cancelPendingFileDragOpen()
+            if !window.ignoresMouseEvents {
+                window.ignoresMouseEvents = true
+            }
+            return
+        }
+
         let mouseLocation = NSEvent.mouseLocation // Screen coordinates (origin bottom-left)
         let frame = window.frame
+
+        // When "Disable Mouse Trigger" is ON, never react to hover or file drags while idle (unless an alert popup is active)
+        let mouseTriggerDisabled = appState.prefs.disableMouseTrigger
+        if mouseTriggerDisabled &&
+           appState.displayState == .idle &&
+           !appState.timerService.isAlarmRinging &&
+           appState.notificationService.activePopup == nil {
+            cancelPendingFileDragOpen()
+            if !window.ignoresMouseEvents {
+                window.ignoresMouseEvents = true
+            }
+            return
+        }
 
         // Ultra-fast early exit on normal mouse movement anywhere outside the top notch zone while idle
         if event.type == .mouseMoved &&
@@ -187,7 +370,7 @@ final class NotchWindowController: NSWindowController {
         }
 
         // Hold-near-notch delay before auto-opening Clips -> Files shelf during file drag
-        if event.type == .leftMouseDragged && isDraggingFileFromFinderOrApp() {
+        if !mouseTriggerDisabled && event.type == .leftMouseDragged && isDraggingFileFromFinderOrApp() {
             let triggerW: CGFloat = appState.displayState == .expanded ? (Self.expandedWidth + 24) : 360
             let triggerH: CGFloat = appState.displayState == .expanded ? (CGFloat(appState.prefs.expandedHeight) + 24) : 84
             let dragTriggerRect = NSRect(
@@ -326,8 +509,8 @@ final class NotchWindowController: NSWindowController {
         if inside {
             collapseWorkItem?.cancel()
             collapseWorkItem = nil
-            // Immediately transition idle -> peek on hover (do NOT auto-open full panel until clicked)
-            if state == .idle {
+            // Immediately transition idle -> peek on hover (unless mouse trigger is disabled)
+            if state == .idle && !mouseTriggerDisabled {
                 appState.setDisplayState(.peek)
             }
         } else {

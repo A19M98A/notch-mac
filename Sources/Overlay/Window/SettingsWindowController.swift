@@ -321,6 +321,46 @@ struct NotchSettingsView: View {
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
 
+                // Visibility & Trigger Controls
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("VISIBILITY & TRIGGERS")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.4))
+
+                    toggleRow("Hide Idle Strip (Invisible When Collapsed)", isOn: Binding(
+                        get: { appState.prefs.hideIdleStrip },
+                        set: { v in appState.updatePreferences { $0.hideIdleStrip = v } }
+                    ))
+                    toggleRow("Disable Mouse Hover Trigger (Hotkey / Menu Bar Only)", isOn: Binding(
+                        get: { appState.prefs.disableMouseTrigger },
+                        set: { v in appState.updatePreferences { $0.disableMouseTrigger = v } }
+                    ))
+                    toggleRow("Hide Automatically in Fullscreen Apps", isOn: Binding(
+                        get: { appState.prefs.hideInFullscreen },
+                        set: { v in appState.updatePreferences { $0.hideInFullscreen = v } }
+                    ))
+
+                    HStack {
+                        Text(appState.isManuallyHidden ? "Notch is currently hidden (restore with ⌥Space or Menu Bar)." : "You can also click the eye icon in the Notch header to hide completely.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .lineLimit(2)
+                        Spacer()
+                        Button(appState.isManuallyHidden ? "Show Notch" : "Hide Now") {
+                            appState.toggleManualHide()
+                            flashHint(appState.isManuallyHidden ? "Notch hidden" : "Notch visible")
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(Capsule().fill(appState.isManuallyHidden ? Color.cyan : Color.white.opacity(0.11)))
+                        .foregroundStyle(appState.isManuallyHidden ? .black : .white.opacity(0.9))
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
+
                 // Behavior Toggles
                 VStack(spacing: 10) {
                     toggleRow("Show Network Speed on Hover", isOn: Binding(

@@ -18,6 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appState: AppState!
     private var notchController: NotchWindowController!
     private var statusItem: NSStatusItem!
+    private var hideNotchMenuItem: NSMenuItem!
+    private var hideIdleStripMenuItem: NSMenuItem!
+    private var disableMouseTriggerMenuItem: NSMenuItem!
+    private var hideInFullscreenMenuItem: NSMenuItem!
     private var hideSystemBannersMenuItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -73,11 +77,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         menu.addItem(NSMenuItem(title: "Toggle NotchPulse (⌥Space)", action: #selector(toggleNotch), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Toggle Top-Right System HUD", action: #selector(toggleSystemHUD), keyEquivalent: ""))
-        hideSystemBannersMenuItem = NSMenuItem(title: "Don't Show System Notifications", action: #selector(toggleHideSystemNotifications), keyEquivalent: "")
-        menu.addItem(hideSystemBannersMenuItem)
+        hideNotchMenuItem = NSMenuItem(title: "Hide Notch Completely", action: #selector(toggleHideNotch), keyEquivalent: "")
+        menu.addItem(hideNotchMenuItem)
         menu.addItem(NSMenuItem(title: "Pin / Unpin Notch", action: #selector(togglePin), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
+        hideIdleStripMenuItem = NSMenuItem(title: "Hide Idle Strip", action: #selector(toggleHideIdleStrip), keyEquivalent: "")
+        menu.addItem(hideIdleStripMenuItem)
+        disableMouseTriggerMenuItem = NSMenuItem(title: "Disable Mouse Hover Trigger", action: #selector(toggleDisableMouseTrigger), keyEquivalent: "")
+        menu.addItem(disableMouseTriggerMenuItem)
+        hideInFullscreenMenuItem = NSMenuItem(title: "Hide in Fullscreen Apps", action: #selector(toggleHideInFullscreen), keyEquivalent: "")
+        menu.addItem(hideInFullscreenMenuItem)
+        hideSystemBannersMenuItem = NSMenuItem(title: "Don't Show System Notifications", action: #selector(toggleHideSystemNotifications), keyEquivalent: "")
+        menu.addItem(hideSystemBannersMenuItem)
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "Toggle Top-Right System HUD", action: #selector(toggleSystemHUD), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "PairPlay Audio Studio…", action: #selector(openPairPlayStudio), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Virtual Mic Mixer…", action: #selector(openVirtualMicStudio), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "VPN Configurations…", action: #selector(openVPNConfigs), keyEquivalent: ""))
@@ -88,7 +101,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        hideNotchMenuItem?.title = appState.isManuallyHidden ? "Show Notch" : "Hide Notch Completely"
+        hideNotchMenuItem?.state = appState.isManuallyHidden ? .on : .off
+        hideIdleStripMenuItem?.state = appState.prefs.hideIdleStrip ? .on : .off
+        disableMouseTriggerMenuItem?.state = appState.prefs.disableMouseTrigger ? .on : .off
+        hideInFullscreenMenuItem?.state = appState.prefs.hideInFullscreen ? .on : .off
         hideSystemBannersMenuItem?.state = appState.prefs.autoDismissMacBanner ? .on : .off
+    }
+
+    @objc private func toggleHideNotch() {
+        appState.toggleManualHide()
+    }
+
+    @objc private func toggleHideIdleStrip() {
+        let next = !appState.prefs.hideIdleStrip
+        appState.updatePreferences { $0.hideIdleStrip = next }
+    }
+
+    @objc private func toggleDisableMouseTrigger() {
+        let next = !appState.prefs.disableMouseTrigger
+        appState.updatePreferences { $0.disableMouseTrigger = next }
+    }
+
+    @objc private func toggleHideInFullscreen() {
+        let next = !appState.prefs.hideInFullscreen
+        appState.updatePreferences { $0.hideInFullscreen = next }
     }
 
     @objc private func toggleHideSystemNotifications() {
@@ -150,15 +187,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch action {
         case .toggleNotch:
             appState.toggleFromHotkey()
+        case .toggleHideNotch:
+            appState.toggleManualHide()
         case .toggleSystemHUD:
             SystemHUDWindowController.toggle(appState: appState)
         case .togglePin:
+            appState.isManuallyHidden = false
             appState.togglePin()
         case .tabMedia, .tabMixer, .tabOutput, .tabMic, .tabVPN, .tabTimer, .tabClipboard, .tabNotifications, .tabMonitor:
             if let tab = action.notchTab {
-                if appState.displayState == .expanded && appState.selectedTab == tab {
+                if !appState.isManuallyHidden && appState.displayState == .expanded && appState.selectedTab == tab {
                     appState.toggleFromHotkey()
                 } else {
+                    appState.isManuallyHidden = false
                     appState.selectedTab = tab
                     appState.isPinned = true
                     appState.setDisplayState(.expanded)
