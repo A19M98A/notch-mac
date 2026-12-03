@@ -341,20 +341,20 @@ struct NotchSettingsView: View {
                     ))
 
                     HStack {
-                        Text(appState.isManuallyHidden ? "Notch is currently hidden (restore with ⌥Space or Menu Bar)." : "You can also click the eye icon in the Notch header to hide completely.")
+                        Text(appState.isOverlaySuppressed ? "Notch is currently hidden (restore with Hide/Show shortcut, ⌥Space, or Menu Bar)." : "You can also click the eye icon in the Notch header to hide completely.")
                             .font(.system(size: 10))
                             .foregroundStyle(.white.opacity(0.45))
                             .lineLimit(2)
                         Spacer()
-                        Button(appState.isManuallyHidden ? "Show Notch" : "Hide Now") {
+                        Button(appState.isOverlaySuppressed ? "Show Notch" : "Hide Now") {
                             appState.toggleManualHide()
-                            flashHint(appState.isManuallyHidden ? "Notch hidden" : "Notch visible")
+                            flashHint(appState.isOverlaySuppressed ? "Notch hidden" : "Notch visible")
                         }
                         .font(.system(size: 10, weight: .bold))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4.5)
-                        .background(Capsule().fill(appState.isManuallyHidden ? Color.cyan : Color.white.opacity(0.11)))
-                        .foregroundStyle(appState.isManuallyHidden ? .black : .white.opacity(0.9))
+                        .background(Capsule().fill(appState.isOverlaySuppressed ? Color.cyan : Color.white.opacity(0.11)))
+                        .foregroundStyle(appState.isOverlaySuppressed ? .black : .white.opacity(0.9))
                         .buttonStyle(.plain)
                     }
                 }

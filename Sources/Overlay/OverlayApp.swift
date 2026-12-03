@@ -101,8 +101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        hideNotchMenuItem?.title = appState.isManuallyHidden ? "Show Notch" : "Hide Notch Completely"
-        hideNotchMenuItem?.state = appState.isManuallyHidden ? .on : .off
+        hideNotchMenuItem?.title = appState.isOverlaySuppressed ? "Show Notch" : "Hide Notch Completely"
+        hideNotchMenuItem?.state = appState.isOverlaySuppressed ? .on : .off
         hideIdleStripMenuItem?.state = appState.prefs.hideIdleStrip ? .on : .off
         disableMouseTriggerMenuItem?.state = appState.prefs.disableMouseTrigger ? .on : .off
         hideInFullscreenMenuItem?.state = appState.prefs.hideInFullscreen ? .on : .off

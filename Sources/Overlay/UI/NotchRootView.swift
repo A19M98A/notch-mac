@@ -45,7 +45,7 @@ struct NotchRootView: View {
     }
 
     private var shouldHideIdleStrip: Bool {
-        effectiveState == .idle && (appState.prefs.hideIdleStrip || (appState.prefs.hideInFullscreen && appState.isFullscreenAppActive))
+        effectiveState == .idle && (appState.prefs.hideIdleStrip || appState.isHiddenByFullscreen)
     }
 
     private var notchHeight: CGFloat {

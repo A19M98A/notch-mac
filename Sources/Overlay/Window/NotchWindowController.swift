@@ -155,8 +155,9 @@ final class NotchWindowController: NSWindowController {
             appState.$isFullscreenAppActive.removeDuplicates(),
             appState.$displayState.removeDuplicates()
         )
+        .combineLatest(appState.$isForceShownInFullscreen.removeDuplicates())
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] _, _, _, _ in
+        .sink { [weak self] _, _ in
             self?.syncFullscreenPollingTimer()
             self?.syncWindowBehaviorAndVisibility()
         }
@@ -216,10 +217,15 @@ final class NotchWindowController: NSWindowController {
         }
         let isFS = detectFrontmostAppFullscreen()
         if appState.isFullscreenAppActive != isFS {
-            if isFS && appState.prefs.hideInFullscreen && appState.displayState != .idle {
-                // Entering fullscreen collapses any previously open notch so fullscreen starts completely clean
-                appState.isPinned = false
-                appState.displayState = .idle
+            if isFS && appState.prefs.hideInFullscreen {
+                // Entering fullscreen resets any prior fullscreen override & collapses open notch
+                appState.isForceShownInFullscreen = false
+                if appState.displayState != .idle {
+                    appState.isPinned = false
+                    appState.displayState = .idle
+                }
+            } else if !isFS && appState.isForceShownInFullscreen {
+                appState.isForceShownInFullscreen = false
             }
             appState.isFullscreenAppActive = isFS
         }

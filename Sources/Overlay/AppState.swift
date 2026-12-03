@@ -120,15 +120,19 @@ final class AppState: ObservableObject {
     @Published var isPinned: Bool = false
     @Published var isManuallyHidden: Bool = false
     @Published var isFullscreenAppActive: Bool = false
+    @Published var isForceShownInFullscreen: Bool = false
     @Published var selectedTab: NotchTab = .media
     @Published var enabledTabs: Set<NotchTab> = Set(NotchTab.allCases)
     @Published var prefs = NotchPreferences()
     @Published var showVolumeHUD: Bool = false
 
     var isExpanded: Bool { displayState == .expanded }
+    var isHiddenByFullscreen: Bool {
+        prefs.hideInFullscreen && isFullscreenAppActive && !isForceShownInFullscreen
+    }
     var isOverlaySuppressed: Bool {
         if isManuallyHidden { return true }
-        if prefs.hideInFullscreen && isFullscreenAppActive {
+        if isHiddenByFullscreen {
             return displayState != .expanded
         }
         return false
@@ -529,6 +533,7 @@ final class AppState: ObservableObject {
 
     func setManuallyHidden(_ hidden: Bool) {
         if hidden {
+            isForceShownInFullscreen = false
             isPinned = false
             showVolumeHUD = false
             if displayState != .idle {
@@ -540,7 +545,25 @@ final class AppState: ObservableObject {
     }
 
     func toggleManualHide() {
-        setManuallyHidden(!isManuallyHidden)
+        if isOverlaySuppressed {
+            // Higher priority than Hide-in-Fullscreen: always show immediately when toggled on
+            isManuallyHidden = false
+            if prefs.hideInFullscreen && isFullscreenAppActive {
+                isForceShownInFullscreen = true
+            }
+        } else {
+            // Currently visible -> hide completely
+            isForceShownInFullscreen = false
+            isPinned = false
+            showVolumeHUD = false
+            if displayState != .idle {
+                displayState = .idle
+            }
+            notificationService.dismissAllPopups()
+            if !(prefs.hideInFullscreen && isFullscreenAppActive) {
+                isManuallyHidden = true
+            }
+        }
     }
 
     func toggleFromHotkey() {
