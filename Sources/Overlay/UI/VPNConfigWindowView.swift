@@ -23,6 +23,7 @@ private enum SortMode: String {
 private enum RuleKindFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case domain = "Domain"
+    case pattern = "Pattern"
     case ipCidr = "IP / CIDR"
     case service = "Service"
     case enabled = "Active"
@@ -49,9 +50,11 @@ struct VPNConfigWindowView: View {
     @State private var newRuleTarget: String = ""
     @State private var newRuleLabel: String = ""
     @State private var newRuleTag: String = ""
-    @State private var newRuleType: VPNRuleType = .domain
+    @State private var newRuleTypeOverride: VPNRuleType? = nil
+    @State private var ruleSearchText: String = ""
     @State private var selectedRuleCategory: String = "All"
     @State private var selectedRuleKindFilter: RuleKindFilter = .all
+    @State private var collapsedRuleCategories: Set<String> = []
     @State private var duplicateRuleAlert: String? = nil
     @State private var editingTagRule: VPNRule? = nil
     @State private var editingTagText: String = ""
@@ -140,7 +143,7 @@ struct VPNConfigWindowView: View {
                 .padding(.bottom, 16)
             }
         }
-        .frame(width: 520, height: 600)
+        .frame(width: 560, height: 640)
         .clipShape(panelShape)
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(.dark)
@@ -540,7 +543,20 @@ struct VPNConfigWindowView: View {
         )
     }
 
-    // MARK: - Rules Screen (Search, Auto-Categories, Tagging, Duplicate Guard & Live Bypass Refresh)
+    // MARK: - Rules Screen (Redesigned: Pattern Rules, Search, Grouped Collapsible Categories & Live Reload)
+
+    private var effectiveNewRuleType: VPNRuleType {
+        if let override = newRuleTypeOverride { return override }
+        let trimmed = newRuleTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .domain }
+        return VPNService.detectRuleType(for: trimmed)
+    }
+
+    private var livePatternPreview: String? {
+        let trimmed = newRuleTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, effectiveNewRuleType == .pattern else { return nil }
+        return SingBoxDomainMatcher.compile(target: trimmed, type: .pattern)?.humanDescription
+    }
 
     private var ruleCategories: [(name: String, count: Int)] {
         let rules = vpnService.activeRules
@@ -548,7 +564,11 @@ struct VPNConfigWindowView: View {
         for r in rules {
             counts[r.resolvedCategory, default: 0] += 1
         }
+        // Sort user/compact categories first, large bulk IP groups (like Dota 2 / Steam) last
         let sorted = counts.keys.sorted { a, b in
+            let aBulk = (a == "Dota 2 / Steam")
+            let bBulk = (b == "Dota 2 / Steam")
+            if aBulk != bBulk { return !aBulk }
             let ca = counts[a] ?? 0
             let cb = counts[b] ?? 0
             if ca != cb { return ca > cb }
@@ -558,29 +578,50 @@ struct VPNConfigWindowView: View {
     }
 
     private var filteredRules: [VPNRule] {
-        vpnService.activeRules.filter { rule in
+        let q = ruleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return vpnService.activeRules.filter { rule in
             if selectedRuleCategory != "All" && rule.resolvedCategory != selectedRuleCategory {
                 return false
             }
             switch selectedRuleKindFilter {
             case .all: break
             case .domain: if rule.type != .domain { return false }
+            case .pattern: if rule.type != .pattern { return false }
             case .ipCidr: if rule.type != .ipCidr { return false }
             case .service: if rule.type != .service { return false }
             case .enabled: if !rule.enabled { return false }
             case .disabled: if rule.enabled { return false }
             }
+            if !q.isEmpty {
+                let hay = "\(rule.target) \(rule.label) \(rule.resolvedCategory) \(rule.type.label)".lowercased()
+                if !hay.contains(q) { return false }
+            }
             return true
         }
+    }
+
+    private var groupedFilteredRules: [(category: String, rules: [VPNRule])] {
+        var map: [String: [VPNRule]] = [:]
+        for r in filteredRules {
+            map[r.resolvedCategory, default: []].append(r)
+        }
+        let orderedKeys = map.keys.sorted { a, b in
+            let aBulk = (a == "Dota 2 / Steam")
+            let bBulk = (b == "Dota 2 / Steam")
+            if aBulk != bBulk { return !aBulk }
+            return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+        }
+        return orderedKeys.map { ($0, map[$0] ?? []) }
     }
 
     private var rulesManagerView: some View {
         let allRules = vpnService.activeRules
         let visibleRules = filteredRules
+        let shouldGroup = selectedRuleCategory == "All" && ruleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return VStack(alignment: .leading, spacing: 10) {
-            // Top Mode Switcher + Refresh IPs + Bulk Actions
-            HStack(spacing: 8) {
+            // 1. Top Bar: Mode Switcher + Presets Menu + Apply/Refresh + Bulk Menu
+            HStack(spacing: 7) {
                 Picker("", selection: Binding(
                     get: { vpnService.store.mode },
                     set: {
@@ -595,30 +636,106 @@ struct VPNConfigWindowView: View {
                 }
                 .pickerStyle(.segmented)
 
+                // Compact Presets Dropdown (frees up an entire row!)
+                Menu {
+                    Button {
+                        vpnService.addPresetRules(service: "Iran (.ir)")
+                    } label: {
+                        Label("All .ir Domains (*.ir)", systemImage: "asterisk.circle")
+                    }
+
+                    Button {
+                        vpnService.addGoogleServiceRule()
+                    } label: {
+                        Label("Google & YouTube (IPs)", systemImage: "play.rectangle")
+                    }
+
+                    Button {
+                        showSDRSheet = true
+                        isLoadingSDR = true
+                        VPNRuleServices.fetchSteamSDR { pops, err in
+                            isLoadingSDR = false
+                            sdrPops = pops
+                            if let err, pops.isEmpty {
+                                vpnService.setFeedback(err, isError: true)
+                            }
+                        }
+                    } label: {
+                        Label("Dota 2 / Steam SDR…", systemImage: "gamecontroller")
+                    }
+
+                    Divider()
+
+                    Button {
+                        vpnService.addPresetRules(service: "Telegram")
+                    } label: {
+                        Label("Telegram", systemImage: "paperplane")
+                    }
+
+                    Button {
+                        vpnService.addPresetRules(service: "Apple & iCloud")
+                    } label: {
+                        Label("Apple & iCloud", systemImage: "icloud")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Presets")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(Capsule().fill(Color.white.opacity(0.09)))
+                    .foregroundStyle(.white.opacity(0.85))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                // Live Apply / Refresh Button
+                let needsApply = vpnService.hasPendingRuleChanges && vpnService.liveStatus.connected
                 Button {
                     vpnService.refreshBypassAndIPs()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
+                        Image(systemName: needsApply ? "bolt.fill" : "arrow.clockwise")
                             .font(.system(size: 10, weight: .bold))
-                        Text(vpnService.isRefreshingBypass ? "Refreshing…" : "Refresh IPs")
-                            .font(.system(size: 10, weight: .bold))
+                        Text(vpnService.isRefreshingBypass ? "Applying…" : (needsApply ? "Apply Live" : "Refresh"))
+                            .font(.system(size: 10.5, weight: .bold))
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(Color.green.opacity(vpnService.isRefreshingBypass ? 0.14 : 0.22)))
-                    .foregroundStyle(.green)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        Capsule().fill(
+                            needsApply
+                                ? Color.orange.opacity(0.28)
+                                : Color.green.opacity(vpnService.isRefreshingBypass ? 0.14 : 0.20)
+                        )
+                    )
+                    .overlay(
+                        Capsule().stroke(needsApply ? Color.orange.opacity(0.65) : Color.clear, lineWidth: 1)
+                    )
+                    .foregroundStyle(needsApply ? .orange : .green)
                 }
                 .buttonStyle(.plain)
                 .disabled(vpnService.isRefreshingBypass)
-                .help("Flush DNS, resolve fresh IPs for domain rules & reload live bypass")
+                .help("Flush DNS, refresh domain IPs & reload live VPN rules")
 
                 Menu {
-                    Button("Enable Filtered (\(visibleRules.count))") {
+                    Button("Enable Visible (\(visibleRules.count))") {
                         vpnService.setRulesEnabled(visibleRules, enabled: true)
                     }
-                    Button("Disable Filtered (\(visibleRules.count))") {
+                    Button("Disable Visible (\(visibleRules.count))") {
                         vpnService.setRulesEnabled(visibleRules, enabled: false)
+                    }
+                    if shouldGroup {
+                        Divider()
+                        Button("Collapse All Groups") {
+                            collapsedRuleCategories = Set(groupedFilteredRules.map(\.category))
+                        }
+                        Button("Expand All Groups") {
+                            collapsedRuleCategories.removeAll()
+                        }
                     }
                     Divider()
                     Button("Export Backup JSON…") {
@@ -632,183 +749,236 @@ struct VPNConfigWindowView: View {
                         let disabled = allRules.filter { !$0.enabled }
                         vpnService.deleteRules(disabled)
                     }
-                    Button("Delete Filtered (\(visibleRules.count))", role: .destructive) {
+                    Button("Delete Visible (\(visibleRules.count))", role: .destructive) {
                         vpnService.deleteRules(visibleRules)
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 24, height: 24)
+                        .frame(width: 22, height: 22)
                 }
                 .menuStyle(.borderlessButton)
-                .frame(width: 24)
+                .frame(width: 22)
             }
             .padding(.horizontal, 18)
 
-            // Add Rule Row + Optional Tag + Duplicate Alert
-            VStack(alignment: .leading, spacing: 7) {
+            // 2. Unified Smart Add Rule Card
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Picker("", selection: $newRuleType) {
+                    // Auto-detected or manual type badge
+                    Menu {
+                        Button("Auto-detect") { newRuleTypeOverride = nil }
+                        Divider()
                         ForEach(VPNRuleType.allCases) { t in
-                            Text(t.label).tag(t)
+                            Button(t.label) { newRuleTypeOverride = t }
                         }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(effectiveNewRuleType.shortLabel)
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 7, weight: .bold))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(effectiveNewRuleType.accentColor.opacity(0.22)))
+                        .foregroundStyle(effectiveNewRuleType.accentColor)
                     }
-                    .frame(width: 88)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help(newRuleTypeOverride == nil ? "Auto-detected rule type (click to override)" : "Manual rule type override")
 
-                    TextField(newRuleType == .domain ? "Domain or URL (e.g. youtube.com)" : "e.g. 1.1.1.1/32", text: $newRuleTarget)
+                    TextField("Domain, pattern (*.ir, *iust*), or IP/CIDR", text: $newRuleTarget)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.55)))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(duplicateRuleAlert != nil ? Color.orange.opacity(0.75) : Color.white.opacity(0.10), lineWidth: 1))
+                        .onSubmit { submitNewRule() }
                         .onChange(of: newRuleTarget) { _ in
                             if duplicateRuleAlert != nil { duplicateRuleAlert = nil }
                         }
 
-                    TextField("Tag (optional)", text: $newRuleTag)
+                    Divider()
+                        .frame(height: 14)
+                        .overlay(Color.white.opacity(0.12))
+
+                    TextField("Tag", text: $newRuleTag)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .frame(width: 108)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.55)))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.10), lineWidth: 1))
+                        .font(.system(size: 11))
+                        .frame(width: 78)
+                        .onSubmit { submitNewRule() }
 
                     Button {
                         submitNewRule()
                     } label: {
-                        Text("Add")
+                        Image(systemName: "plus")
                             .font(.system(size: 11, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(Color.cyan.opacity(0.28)))
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.cyan.opacity(newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty ? 0.12 : 0.30)))
                             .foregroundStyle(.cyan)
                     }
                     .buttonStyle(.plain)
                     .disabled(newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .help("Add rule (Return)")
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.50)))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11).stroke(
+                        duplicateRuleAlert != nil ? Color.orange.opacity(0.75) : Color.white.opacity(0.11),
+                        lineWidth: 1
+                    )
+                )
 
                 if let dupMsg = duplicateRuleAlert {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 10))
                             .foregroundStyle(.orange)
                         Text(dupMsg)
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.orange)
                         Spacer()
-                        Button("Dismiss") {
-                            duplicateRuleAlert = nil
-                        }
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.6))
-                        .buttonStyle(.plain)
+                        Button("Dismiss") { duplicateRuleAlert = nil }
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.6))
+                            .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.orange.opacity(0.14)))
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.14)))
+                } else if let preview = livePatternPreview {
+                    HStack(spacing: 5) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.purple)
+                        Text(preview)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.purple.opacity(0.92))
+                    }
+                    .padding(.horizontal, 4)
+                } else {
+                    Text("Tip: iust.ac.ir (domain + subdomains) · *.ir or *iust* (pattern) · 10.0.0.0/8 (CIDR)")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.36))
+                        .padding(.horizontal, 4)
                 }
+            }
+            .padding(.horizontal, 18)
 
-                // Quick Service Presets
-                ScrollView(.horizontal, showsIndicators: false) {
+            // 3. Search + Kind Filter + Category Chips
+            VStack(spacing: 7) {
+                HStack(spacing: 7) {
                     HStack(spacing: 6) {
-                        Button("+ Google & YouTube (IPs)") {
-                            vpnService.addGoogleServiceRule()
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.4))
+                        TextField("Search \(allRules.count) rules…", text: $ruleSearchText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11))
+                        if !ruleSearchText.isEmpty {
+                            Button {
+                                ruleSearchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .font(.system(size: 10, weight: .bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.green.opacity(0.20)))
-                        .foregroundStyle(.green)
-                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
 
-                        Button("+ Dota 2 / Steam SDR") {
-                            showSDRSheet = true
-                            isLoadingSDR = true
-                            VPNRuleServices.fetchSteamSDR { pops, err in
-                                isLoadingSDR = false
-                                sdrPops = pops
-                                if let err, pops.isEmpty {
-                                    vpnService.setFeedback(err, isError: true)
+                    Menu {
+                        ForEach(RuleKindFilter.allCases) { f in
+                            Button {
+                                selectedRuleKindFilter = f
+                            } label: {
+                                HStack {
+                                    Text(f.rawValue)
+                                    if selectedRuleKindFilter == f {
+                                        Image(systemName: "checkmark")
+                                    }
                                 }
                             }
                         }
-                        .font(.system(size: 10, weight: .bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.orange.opacity(0.20)))
-                        .foregroundStyle(.orange)
-                        .buttonStyle(.plain)
-
-                        ForEach(["Telegram", "Apple & iCloud"], id: \.self) { preset in
-                            Button("+ \(preset)") {
-                                vpnService.addPresetRules(service: preset)
-                            }
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(Color.white.opacity(0.08)))
-                            .foregroundStyle(.white.opacity(0.8))
-                            .buttonStyle(.plain)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                                .font(.system(size: 10.5))
+                            Text(selectedRuleKindFilter.rawValue)
+                                .font(.system(size: 10.5, weight: .semibold))
                         }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(selectedRuleKindFilter == .all ? Color.white.opacity(0.06) : Color.cyan.opacity(0.20))
+                        )
+                        .foregroundStyle(selectedRuleKindFilter == .all ? .white.opacity(0.75) : .cyan)
                     }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                 }
-            }
-            .padding(.horizontal, 18)
 
-            // Category Filter Chips + Kind Filter
-            HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(ruleCategories, id: \.name) { cat in
-                            let selected = selectedRuleCategory == cat.name
-                            Button {
-                                selectedRuleCategory = cat.name
-                            } label: {
-                                Text("\(cat.name) (\(cat.count))")
-                                    .font(.system(size: 10, weight: selected ? .bold : .medium))
+                // Category Filter Pills
+                if ruleCategories.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(ruleCategories, id: \.name) { cat in
+                                let selected = selectedRuleCategory == cat.name
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.14)) {
+                                        selectedRuleCategory = cat.name
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(cat.name)
+                                            .font(.system(size: 10, weight: selected ? .bold : .medium))
+                                        Text("\(cat.count)")
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(selected ? .cyan.opacity(0.9) : .white.opacity(0.45))
+                                    }
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 4)
-                                    .background(Capsule().fill(selected ? Color.cyan.opacity(0.24) : Color.white.opacity(0.07)))
+                                    .background(Capsule().fill(selected ? Color.cyan.opacity(0.22) : Color.white.opacity(0.06)))
                                     .foregroundStyle(selected ? .cyan : .white.opacity(0.75))
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
-
-                Picker("", selection: $selectedRuleKindFilter) {
-                    ForEach(RuleKindFilter.allCases) { f in
-                        Text(f.rawValue).tag(f)
-                    }
-                }
-                .frame(width: 92)
             }
             .padding(.horizontal, 18)
 
-            // Active Rules List
+            // 4. Rules List (Grouped Collapsible or Flat Filtered)
             if allRules.isEmpty {
                 VStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.white.opacity(0.25))
                     Text(vpnService.store.mode == .vpnDefault ? "No bypass rules yet" : "No VPN rules yet")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.55))
-                    Text("Add domains, IP/CIDRs, Google IP ranges, or copy bypass rules from ocpanel.")
-                        .font(.system(size: 10))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Text("Add domains (colab.iust.ac.ir), patterns (*.ir, *iust*), IP/CIDRs, or pick a Preset above.")
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.white.opacity(0.38))
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 28)
             } else if visibleRules.isEmpty {
                 VStack(spacing: 6) {
                     Text("No matching rules")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.55))
-                    Button("Show All Rules") {
+                    Button("Clear Filters") {
                         selectedRuleCategory = "All"
                         selectedRuleKindFilter = .all
+                        ruleSearchText = ""
                     }
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(.cyan)
@@ -817,80 +987,21 @@ struct VPNConfigWindowView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 6) {
-                        ForEach(visibleRules) { rule in
-                            let resolvedIPs = vpnService.resolvedIPsByRuleID[rule.id] ?? []
-                            HStack(spacing: 9) {
-                                Toggle("", isOn: Binding(
-                                    get: { rule.enabled },
-                                    set: { _ in vpnService.toggleRule(rule) }
-                                ))
-                                .toggleStyle(.switch)
-                                .controlSize(.mini)
-                                .labelsHidden()
-
-                                Text(rule.type.label)
-                                    .font(.system(size: 9, weight: .bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(Color.cyan.opacity(0.18)))
-                                    .foregroundStyle(.cyan)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(rule.target)
-                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(rule.enabled ? .white : .white.opacity(0.4))
-                                            .lineLimit(1)
-
-                                        Button {
-                                            editingTagRule = rule
-                                            editingTagText = rule.tag
-                                        } label: {
-                                            Text(rule.resolvedCategory)
-                                                .font(.system(size: 9, weight: .semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(Capsule().fill(rule.tag.isEmpty ? Color.white.opacity(0.08) : Color.purple.opacity(0.22)))
-                                                .foregroundStyle(rule.tag.isEmpty ? Color.white.opacity(0.65) : Color.purple)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Click to edit tag")
-                                    }
-
-                                    HStack(spacing: 6) {
-                                        if !rule.label.isEmpty {
-                                            Text(rule.label)
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(.white.opacity(0.45))
-                                                .lineLimit(1)
-                                        }
-                                        if !resolvedIPs.isEmpty {
-                                            Text("IP: \(resolvedIPs.prefix(2).joined(separator: ", "))\(resolvedIPs.count > 2 ? " +\(resolvedIPs.count - 2)" : "")")
-                                                .font(.system(size: 9.5, design: .monospaced))
-                                                .foregroundStyle(.green.opacity(0.8))
-                                                .help(resolvedIPs.joined(separator: "\n"))
-                                        }
-                                    }
-                                }
-
-                                Spacer()
-
-                                Button {
-                                    vpnService.deleteRule(rule)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.red.opacity(0.75))
-                                }
-                                .buttonStyle(.plain)
+                    LazyVStack(spacing: 8) {
+                        if shouldGroup {
+                            ForEach(groupedFilteredRules, id: \.category) { group in
+                                ruleCategoryGroupView(category: group.category, rules: group.rules)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.05)))
+                        } else {
+                            VStack(spacing: 5) {
+                                ForEach(visibleRules) { rule in
+                                    compactRuleRow(rule, showCategoryPill: selectedRuleCategory == "All")
+                                }
+                            }
                         }
                     }
                     .padding(.horizontal, 18)
+                    .padding(.bottom, 6)
                 }
             }
         }
@@ -926,10 +1037,165 @@ struct VPNConfigWindowView: View {
         }
     }
 
+    @ViewBuilder
+    private func ruleCategoryGroupView(category: String, rules: [VPNRule]) -> some View {
+        let isCollapsed = collapsedRuleCategories.contains(category)
+        let enabledCount = rules.filter(\.enabled).count
+        let allEnabled = enabledCount == rules.count
+
+        VStack(spacing: 5) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        if isCollapsed {
+                            collapsedRuleCategories.remove(category)
+                        } else {
+                            collapsedRuleCategories.insert(category)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .frame(width: 11)
+
+                        Text(category)
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.92))
+
+                        Text("\(enabledCount)/\(rules.count)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(enabledCount > 0 ? Color.cyan.opacity(0.15) : Color.white.opacity(0.08)))
+                            .foregroundStyle(enabledCount > 0 ? .cyan : .white.opacity(0.45))
+
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                // Quick toggle for entire group
+                Button {
+                    vpnService.setRulesEnabled(rules, enabled: !allEnabled)
+                } label: {
+                    Text(allEnabled ? "Disable All" : "Enable All")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(Color.white.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.055)))
+
+            if !isCollapsed {
+                VStack(spacing: 4) {
+                    ForEach(rules) { rule in
+                        compactRuleRow(rule, showCategoryPill: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func compactRuleRow(_ rule: VPNRule, showCategoryPill: Bool) -> some View {
+        let resolvedIPs = vpnService.resolvedIPsByRuleID[rule.id] ?? []
+
+        return HStack(spacing: 8) {
+            Text(rule.type.shortLabel)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .frame(width: 32)
+                .padding(.vertical, 2.5)
+                .background(Capsule().fill(rule.type.accentColor.opacity(rule.enabled ? 0.20 : 0.08)))
+                .foregroundStyle(rule.type.accentColor.opacity(rule.enabled ? 1.0 : 0.45))
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Text(rule.target)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(rule.enabled ? .white : .white.opacity(0.38))
+                        .lineLimit(1)
+
+                    if showCategoryPill {
+                        Text(rule.resolvedCategory)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(rule.tag.isEmpty ? Color.white.opacity(0.08) : Color.purple.opacity(0.20)))
+                            .foregroundStyle(rule.tag.isEmpty ? Color.white.opacity(0.55) : Color.purple)
+                    }
+                }
+
+                let subtitle = rule.patternSummary ?? (rule.label.isEmpty ? nil : rule.label)
+                if subtitle != nil || !resolvedIPs.isEmpty {
+                    HStack(spacing: 6) {
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(rule.type == .pattern ? Color.purple.opacity(0.75) : Color.white.opacity(0.42))
+                                .lineLimit(1)
+                        }
+                        if !resolvedIPs.isEmpty {
+                            Text(resolvedIPs.prefix(2).joined(separator: ", ") + (resolvedIPs.count > 2 ? " +\(resolvedIPs.count - 2)" : ""))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.green.opacity(0.75))
+                                .help(resolvedIPs.joined(separator: "\n"))
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                editingTagRule = rule
+                editingTagText = rule.tag
+            } label: {
+                Image(systemName: "tag")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(rule.tag.isEmpty ? .white.opacity(0.32) : .purple.opacity(0.85))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .help("Edit tag (\(rule.resolvedCategory))")
+
+            Toggle("", isOn: Binding(
+                get: { rule.enabled },
+                set: { _ in vpnService.toggleRule(rule) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .labelsHidden()
+
+            Button {
+                vpnService.deleteRule(rule)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.red.opacity(0.65))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .help("Delete rule")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9)
+                .fill(Color.white.opacity(rule.enabled ? 0.045 : 0.02))
+        )
+    }
+
     private func submitNewRule() {
         let result = vpnService.addRuleResult(
             target: newRuleTarget,
-            type: newRuleType,
+            type: newRuleTypeOverride,
             label: newRuleLabel,
             tag: newRuleTag
         )
@@ -939,6 +1205,7 @@ struct VPNConfigWindowView: View {
             newRuleTarget = ""
             newRuleLabel = ""
             newRuleTag = ""
+            newRuleTypeOverride = nil
         case .duplicate(let existing):
             NSSound.beep()
             duplicateRuleAlert = "'\(existing.target)' already exists in \(existing.resolvedCategory) — duplicate not added."

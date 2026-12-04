@@ -131,6 +131,7 @@ enum VPNRouteMode: String, Codable, CaseIterable, Identifiable {
 
 enum VPNRuleType: String, Codable, CaseIterable, Identifiable {
     case domain = "domain"
+    case pattern = "pattern"
     case ipCidr = "ip_cidr"
     case service = "service"
 
@@ -138,8 +139,120 @@ enum VPNRuleType: String, Codable, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .domain: return "Domain"
+        case .pattern: return "Pattern"
         case .ipCidr: return "IP / CIDR"
         case .service: return "Service"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .domain: return "DOM"
+        case .pattern: return "PAT"
+        case .ipCidr: return "IP"
+        case .service: return "SVC"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .domain: return .cyan
+        case .pattern: return .purple
+        case .ipCidr: return .blue
+        case .service: return .green
+        }
+    }
+}
+
+/// How a domain or pattern rule compiles into sing-box DNS & route rules.
+enum SingBoxDomainMatcher: Equatable {
+    case suffix(String)
+    case keyword(String)
+    case regex(String)
+
+    /// Compiles a user-entered rule target (e.g. `*.ir`, `*iust*`, `*.iust.*`, `regex:^.*\\.ir$`, `colab.iust.ac.ir`)
+    /// into the appropriate sing-box matcher.
+    static func compile(target: String, type: VPNRuleType) -> SingBoxDomainMatcher? {
+        let raw = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let lower = raw.lowercased()
+
+        if type == .domain {
+            let cleaned = lower.trimmingCharacters(in: CharacterSet(charactersIn: "*."))
+            return cleaned.isEmpty ? nil : .suffix(cleaned)
+        }
+
+        // Pattern matching rules:
+        // 1. Explicit regex: `regex:...` or `/.../`
+        if lower.hasPrefix("regex:") {
+            let expr = String(raw.dropFirst("regex:".count)).trimmingCharacters(in: .whitespaces)
+            return expr.isEmpty ? nil : .regex(expr)
+        }
+        if raw.count >= 2 && raw.hasPrefix("/") && raw.hasSuffix("/") {
+            let expr = String(raw.dropFirst().dropLast())
+            return expr.isEmpty ? nil : .regex(expr)
+        }
+
+        // 2. Explicit keyword: `keyword:...` or `*word*`
+        if lower.hasPrefix("keyword:") {
+            let kw = String(lower.dropFirst("keyword:".count)).trimmingCharacters(in: .whitespaces)
+            return kw.isEmpty ? nil : .keyword(kw)
+        }
+        if lower.hasPrefix("*") && lower.hasSuffix("*") && lower.count > 2 {
+            let inner = String(lower.dropFirst().dropLast())
+            if !inner.contains("*") && !inner.contains("?") {
+                return .keyword(inner)
+            }
+        }
+
+        // 3. Suffix wildcard: `*.ir`, `*.iust.ac.ir`, `.ir`, `.ac.ir`
+        if lower.hasPrefix("*.") {
+            let rest = String(lower.dropFirst(2))
+            if !rest.isEmpty && !rest.contains("*") && !rest.contains("?") {
+                return .suffix(rest)
+            }
+        }
+        if lower.hasPrefix(".") {
+            let rest = String(lower.dropFirst(1))
+            if !rest.isEmpty && !rest.contains("*") && !rest.contains("?") {
+                return .suffix(rest)
+            }
+        }
+
+        // 4. General wildcard glob containing `*` or `?` (e.g. `*.iust.*`, `colab.*.ir`, `sub?.example.com`)
+        if lower.contains("*") || lower.contains("?") {
+            var regex = "^"
+            for ch in lower {
+                switch ch {
+                case "*": regex += ".*"
+                case "?": regex += "."
+                case ".", "+", "(", ")", "[", "]", "{", "}", "^", "$", "|", "\\":
+                    regex += "\\\(ch)"
+                default:
+                    regex.append(ch)
+                }
+            }
+            regex += "$"
+            return .regex(regex)
+        }
+
+        // 5. Plain word with no dot (e.g. `iust`, `shaparak`) -> keyword match
+        if !lower.contains(".") {
+            return .keyword(lower)
+        }
+
+        // 6. Otherwise treat as domain suffix
+        return .suffix(lower)
+    }
+
+    var humanDescription: String {
+        switch self {
+        case .suffix(let s):
+            return "Matches *.\(s) & \(s)"
+        case .keyword(let kw):
+            return "Any domain containing \"\(kw)\""
+        case .regex(let expr):
+            return "Regex: \(expr)"
         }
     }
 }
@@ -171,6 +284,15 @@ struct VPNRule: Identifiable, Codable, Equatable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     }
 
+    /// Returns a subtle human-readable match hint for pattern rules.
+    var patternSummary: String? {
+        guard type == .pattern,
+              let matcher = SingBoxDomainMatcher.compile(target: target, type: type) else {
+            return nil
+        }
+        return matcher.humanDescription
+    }
+
     /// Returns the user-assigned tag if present, or an auto-detected category based on target/label.
     var resolvedCategory: String {
         let custom = tag.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -191,6 +313,12 @@ struct VPNRule: Identifiable, Codable, Equatable {
         }
         if hay.contains("apple") || hay.contains("icloud") || hay.contains("mzstatic") {
             return "Apple & iCloud"
+        }
+        if hay.contains(".ac.ir") || hay.contains(".edu") || hay.contains("iust") {
+            return "Uni"
+        }
+        if hay.hasSuffix(".ir") || hay == "*.ir" || hay == ".ir" || hay.contains("iran") || hay.contains("shaparak") {
+            return "Iran (.ir)"
         }
         if hay.contains("openai") || hay.contains("chatgpt") || hay.contains("anthropic") || hay.contains("claude") || hay.contains("gemini") || hay.contains("perplexity") {
             return "AI"

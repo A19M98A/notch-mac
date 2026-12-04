@@ -21,7 +21,7 @@ final class VPNConfigWindowController: NSWindowController {
 
     private init(vpnService: VPNService) {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -40,7 +40,7 @@ final class VPNConfigWindowController: NSWindowController {
             .environmentObject(vpnService)
 
         let hosting = NSHostingView(rootView: root)
-        hosting.frame = NSRect(x: 0, y: 0, width: 520, height: 600)
+        hosting.frame = NSRect(x: 0, y: 0, width: 560, height: 640)
         hosting.autoresizingMask = [.width, .height]
         window.contentView = hosting
         super.init(window: window)

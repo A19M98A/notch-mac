@@ -34,6 +34,7 @@ final class VPNService: ObservableObject {
     @Published var isBusy: Bool = false
     @Published var isPinging: Bool = false
     @Published var isRefreshingBypass: Bool = false
+    @Published var hasPendingRuleChanges: Bool = false
     @Published var lastBypassRefreshAt: Date? = nil
     @Published var resolvedIPsByRuleID: [String: [String]] = [:]
     @Published var feedbackMessage: String? = nil
@@ -462,20 +463,52 @@ esac
     // MARK: - Split-Tunnel Rules
 
     func setMode(_ mode: VPNRouteMode) {
+        if store.mode != mode, liveStatus.connected {
+            hasPendingRuleChanges = true
+        }
         store.mode = mode
         saveStore()
+    }
+
+    static func detectRuleType(for raw: String) -> VPNRuleType {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = s.lowercased()
+        if lower.hasPrefix("service:") {
+            return .service
+        }
+        if lower.hasPrefix("regex:") || lower.hasPrefix("keyword:")
+            || (s.count >= 2 && s.hasPrefix("/") && s.hasSuffix("/"))
+            || s.contains("*") || s.contains("?") || s.hasPrefix(".") {
+            return .pattern
+        }
+        let cleaned = normalizeRuleTarget(s)
+        if !cleaned.isEmpty && (cleaned.contains("/") || cleaned.allSatisfy({ $0.isNumber || $0 == "." || $0 == ":" })) {
+            return .ipCidr
+        }
+        if !cleaned.isEmpty && !cleaned.contains(".") {
+            return .pattern
+        }
+        return .domain
     }
 
     static func normalizeRuleTarget(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return "" }
-        if s.lowercased().hasPrefix("service:") {
-            return s.lowercased()
+        let lower = s.lowercased()
+        if lower.hasPrefix("service:") {
+            return lower
+        }
+        // Preserve pattern rules intact (wildcards, regex, keyword, leading dot suffix)
+        if lower.hasPrefix("regex:") || (s.count >= 2 && s.hasPrefix("/") && s.hasSuffix("/")) {
+            return s
+        }
+        if lower.hasPrefix("keyword:") || s.contains("*") || s.contains("?") || s.hasPrefix(".") {
+            return lower
         }
         // If the user pasted a full URL (e.g. https://www.youtube.com/watch?v=...), extract the host
         if let url = URL(string: s), let host = url.host, !host.isEmpty {
             s = host
-        } else if s.lowercased().hasPrefix("http://") || s.lowercased().hasPrefix("https://") {
+        } else if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             s = s.replacingOccurrences(of: "^https?://", with: "", options: [.regularExpression, .caseInsensitive])
             if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
             if let q = s.firstIndex(of: "?") { s = String(s[..<q]) }
@@ -499,13 +532,14 @@ esac
 
         let resolvedType: VPNRuleType
         if let type {
-            resolvedType = type
-        } else if key.hasPrefix("service:") {
-            resolvedType = .service
-        } else if cleaned.contains("/") || cleaned.allSatisfy({ $0.isNumber || $0 == "." || $0 == ":" }) {
-            resolvedType = .ipCidr
+            // Auto-upgrade .domain to .pattern if the user typed wildcards/regex/keyword
+            if type == .domain && Self.detectRuleType(for: cleaned) == .pattern {
+                resolvedType = .pattern
+            } else {
+                resolvedType = type
+            }
         } else {
-            resolvedType = .domain
+            resolvedType = Self.detectRuleType(for: cleaned)
         }
 
         let cleanTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -514,6 +548,9 @@ esac
             store.bypassRules.append(rule)
         } else {
             store.vpnRules.append(rule)
+        }
+        if liveStatus.connected {
+            hasPendingRuleChanges = true
         }
         saveStore()
         setFeedback("Added \(cleaned)")
@@ -549,6 +586,7 @@ esac
                 store.vpnRules[i].enabled = enabled
             }
         }
+        if liveStatus.connected { hasPendingRuleChanges = true }
         saveStore()
         setFeedback("\(enabled ? "Enabled" : "Disabled") \(ids.count) rule(s)")
     }
@@ -560,6 +598,7 @@ esac
         } else {
             store.vpnRules.removeAll { ids.contains($0.id) }
         }
+        if liveStatus.connected { hasPendingRuleChanges = true }
         saveStore()
         setFeedback("Removed \(ids.count) rule(s)")
     }
@@ -607,6 +646,7 @@ esac
                    let activeID = self.liveStatus.activeServerID,
                    let srv = self.allServers.first(where: { $0.id == activeID }) {
                     self.isRefreshingBypass = false
+                    self.hasPendingRuleChanges = false
                     self.connectServer(srv)
                     self.setFeedback("Refreshed \(totalIPs) IPs (\(domainRules.count) domains) & reloaded bypass")
                 } else {
@@ -687,6 +727,7 @@ esac
                 store.vpnRules[idx].enabled.toggle()
             }
         }
+        if liveStatus.connected { hasPendingRuleChanges = true }
         saveStore()
     }
 
@@ -696,12 +737,17 @@ esac
         } else {
             store.vpnRules.removeAll { $0.id == rule.id }
         }
+        if liveStatus.connected { hasPendingRuleChanges = true }
         saveStore()
     }
 
     func addPresetRules(service: String) {
         let presets: [(String, VPNRuleType, String)]
         switch service {
+        case "Iran (.ir)":
+            presets = [
+                ("*.ir", .pattern, "All .ir domains")
+            ]
         case "Google & YouTube":
             presets = [
                 ("google.com", .domain, "Google"),
@@ -914,6 +960,7 @@ esac
     func connectServer(_ server: VPNServerConfig) {
         selectServer(server)
         isBusy = true
+        hasPendingRuleChanges = false
         setFeedback("Connecting to \(server.displayName)…")
 
         switch server.proto {

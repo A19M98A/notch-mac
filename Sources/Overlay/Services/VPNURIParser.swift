@@ -253,11 +253,14 @@ enum VPNURIParser {
             ["ip_is_private": true, "outbound": "direct"]
         ]
 
-        // Apply user split-tunnel rules directly in sing-box routing (including ocpanel-style service:google IP ranges)
+        // Apply user split-tunnel rules directly in sing-box DNS & routing
         let activeRules = (mode == .vpnDefault ? bypassRules : vpnRules).filter { $0.enabled }
         let targetOutbound = (mode == .vpnDefault) ? "direct" : "proxy"
+        let targetDNSServer = (mode == .vpnDefault) ? "local" : "remote"
 
-        var domains: [String] = []
+        var domainSuffixes: [String] = []
+        var domainKeywords: [String] = []
+        var domainRegexes: [String] = []
         var cidrs: [String] = []
 
         for rule in activeRules {
@@ -269,20 +272,55 @@ enum VPNURIParser {
                 cidrs.append(contentsOf: ranges)
             } else if rule.type == .ipCidr {
                 cidrs.append(t.contains("/") ? t : "\(t)/32")
-            } else {
-                domains.append(t)
+            } else if let matcher = SingBoxDomainMatcher.compile(target: t, type: rule.type) {
+                switch matcher {
+                case .suffix(let s): domainSuffixes.append(s)
+                case .keyword(let kw): domainKeywords.append(kw)
+                case .regex(let rx): domainRegexes.append(rx)
+                }
             }
         }
 
-        if !domains.isEmpty {
+        let uniqueSuffixes = Array(Set(domainSuffixes)).sorted()
+        let uniqueKeywords = Array(Set(domainKeywords)).sorted()
+        let uniqueRegexes = Array(Set(domainRegexes)).sorted()
+        let uniqueCidrs = Array(Set(cidrs)).sorted()
+
+        // Build matching DNS rules so bypassed domains resolve via local/ISP DNS (critical for .ir / university / split-horizon sites)
+        var dnsRules: [[String: Any]] = []
+        if !uniqueSuffixes.isEmpty {
+            dnsRules.append([
+                "domain_suffix": uniqueSuffixes,
+                "server": targetDNSServer
+            ])
             routeRules.append([
-                "domain_suffix": Array(Set(domains)).sorted(),
+                "domain_suffix": uniqueSuffixes,
                 "outbound": targetOutbound
             ])
         }
-        if !cidrs.isEmpty {
+        if !uniqueKeywords.isEmpty {
+            dnsRules.append([
+                "domain_keyword": uniqueKeywords,
+                "server": targetDNSServer
+            ])
             routeRules.append([
-                "ip_cidr": Array(Set(cidrs)).sorted(),
+                "domain_keyword": uniqueKeywords,
+                "outbound": targetOutbound
+            ])
+        }
+        if !uniqueRegexes.isEmpty {
+            dnsRules.append([
+                "domain_regex": uniqueRegexes,
+                "server": targetDNSServer
+            ])
+            routeRules.append([
+                "domain_regex": uniqueRegexes,
+                "outbound": targetOutbound
+            ])
+        }
+        if !uniqueCidrs.isEmpty {
+            routeRules.append([
+                "ip_cidr": uniqueCidrs,
                 "outbound": targetOutbound
             ])
         }
@@ -292,15 +330,20 @@ enum VPNURIParser {
             routeRules.append(["network": "udp", "port": 443, "action": "reject"])
         }
 
+        var dnsConfig: [String: Any] = [
+            "servers": [
+                ["tag": "remote", "type": "tcp", "server": "1.1.1.1", "detour": "proxy"],
+                ["tag": "local", "type": "local"]
+            ],
+            "final": mode == .vpnDefault ? "remote" : "local"
+        ]
+        if !dnsRules.isEmpty {
+            dnsConfig["rules"] = dnsRules
+        }
+
         return [
             "log": ["level": "warn"],
-            "dns": [
-                "servers": [
-                    ["tag": "remote", "type": "tcp", "server": "1.1.1.1", "detour": "proxy"],
-                    ["tag": "local", "type": "udp", "server": "8.8.8.8"]
-                ],
-                "final": mode == .vpnDefault ? "remote" : "local"
-            ],
+            "dns": dnsConfig,
             "inbounds": [
                 [
                     "type": "tun",
