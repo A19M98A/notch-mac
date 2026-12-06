@@ -20,8 +20,11 @@ case "$CMD" in
             rm -f "$PID_FILE"
         fi
         "$BIN" check -c "$CFG"
-        nohup "$BIN" run -c "$CFG" >> "$LOG_FILE" 2>&1 < /dev/null &
-        echo $! > "$PID_FILE"
+        trap '' HUP
+        "$BIN" run -c "$CFG" >> "$LOG_FILE" 2>&1 < /dev/null &
+        SB_PID=$!
+        disown "$SB_PID" 2>/dev/null || true
+        echo "$SB_PID" > "$PID_FILE"
         ;;
     start-openconnect)
         BIN="$1"

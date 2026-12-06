@@ -95,6 +95,14 @@ final class VPNService: ObservableObject {
         fm.isExecutableFile(atPath: helperPath)
     }
 
+    var isPasswordlessHelperUpToDate: Bool {
+        guard isPasswordlessHelperInstalled,
+              let content = try? String(contentsOfFile: helperPath, encoding: .utf8) else {
+            return false
+        }
+        return content.contains("reset-network") && !content.contains("nohup ")
+    }
+
     func installPasswordlessHelper(completion: @escaping (Bool, String) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -166,8 +174,11 @@ case "$CMD" in
             rm -f "$PID_FILE"
         fi
         "$BIN" check -c "$CFG"
-        nohup "$BIN" run -c "$CFG" >> "$LOG_FILE" 2>&1 < /dev/null &
-        echo $! > "$PID_FILE"
+        trap '' HUP
+        "$BIN" run -c "$CFG" >> "$LOG_FILE" 2>&1 < /dev/null &
+        SB_PID=$!
+        disown "$SB_PID" 2>/dev/null || true
+        echo "$SB_PID" > "$PID_FILE"
         ;;
     start-openconnect)
         BIN="$1"; PID_FILE="$2"; SERVER="$3"; USER_NAME="${4:-}"; PASSWORD="${5:-}"; EXTRA_ARGS="${6:-}"; LOG_FILE="${7:-/tmp/overlay-openconnect.log}"
@@ -1324,7 +1335,9 @@ esac
             var rc: Int32 = -1
             var out = ""
 
+            var usedHelper = false
             if self.fm.isExecutableFile(atPath: self.helperPath) {
+                usedHelper = true
                 let res = self.runProcessWithStatus(
                     executable: "/usr/bin/sudo",
                     arguments: ["-n", self.helperPath, command] + args
@@ -1333,7 +1346,17 @@ esac
                 out = res.1
             }
 
-            if rc != 0 {
+            let needsFallback: Bool = {
+                if !usedHelper { return true }
+                if rc == 0 { return false }
+                let lower = out.lowercased()
+                return lower.contains("password is required")
+                    || lower.contains("not allowed")
+                    || lower.contains("unknown command")
+                    || lower.contains("no such file")
+            }()
+
+            if needsFallback {
                 // Fallback to macOS admin dialog using a direct shell command
                 let shellCmd = self.buildFallbackShellCommand(command: command, args: args)
                 let escaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
@@ -1363,7 +1386,7 @@ esac
         switch command {
         case "start-singbox":
             let bin = args[0], cfg = args[1], pidF = args[2], logF = args[3]
-            return "if [ -f \(q(pidF)) ]; then kill $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; \(q(bin)) check -c \(q(cfg)) && nohup \(q(bin)) run -c \(q(cfg)) >> \(q(logF)) 2>&1 < /dev/null & echo $! > \(q(pidF))"
+            return "if [ -f \(q(pidF)) ]; then kill $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; \(q(bin)) check -c \(q(cfg)) && (trap '' HUP; \(q(bin)) run -c \(q(cfg)) >> \(q(logF)) 2>&1 < /dev/null & echo $! > \(q(pidF)))"
         case "start-openconnect":
             let bin = args[0], pidF = args[1], srv = args[2], usr = args[3], pw = args[4], extra = args[5]
             let logF = args.count > 6 ? args[6] : "/tmp/overlay-openconnect.log"

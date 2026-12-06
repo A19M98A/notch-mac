@@ -62,6 +62,7 @@ struct VPNConfigWindowView: View {
     @State private var sdrPops: [SDRPop] = []
     @State private var isLoadingSDR: Bool = false
     @State private var showResetNetworkAlert: Bool = false
+    @State private var isInstallingHelper: Bool = false
 
     var body: some View {
         let panelShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -1415,23 +1416,55 @@ struct VPNConfigWindowView: View {
 
                     statusRow("sing-box binary", ok: vpnService.singBoxBinaryPath != nil, detail: vpnService.singBoxBinaryPath ?? "Install: brew install sing-box")
                     statusRow("openconnect binary", ok: vpnService.openConnectBinaryPath != nil, detail: vpnService.openConnectBinaryPath ?? "Optional: brew install openconnect")
-                    statusRow("Passwordless helper", ok: vpnService.isPasswordlessHelperInstalled, detail: vpnService.isPasswordlessHelperInstalled ? "Installed (/usr/local/libexec/overlay-vpn-core.sh)" : "Run scripts/install_vpn_helper.sh")
+                    statusRow(
+                        "Passwordless helper",
+                        ok: vpnService.isPasswordlessHelperUpToDate,
+                        detail: vpnService.isPasswordlessHelperUpToDate
+                            ? "Installed & up to date (/usr/local/libexec/overlay-vpn-core.sh)"
+                            : (vpnService.isPasswordlessHelperInstalled
+                                ? "Outdated — update to enable passwordless network reset"
+                                : "Not installed — prompts for password on each VPN action")
+                    )
 
-                    if !vpnService.isPasswordlessHelperInstalled {
-                        Button("Copy Install Helper Command") {
-                            let cmd = "/Users/amin/Documents/Develop/Overlay/scripts/install_vpn_helper.sh"
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(cmd, forType: .string)
-                            vpnService.setFeedback("Copied command to clipboard")
+                    Button {
+                        isInstallingHelper = true
+                        vpnService.installPasswordlessHelper { ok, msg in
+                            isInstallingHelper = false
+                            vpnService.setFeedback(msg, isError: !ok)
                         }
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.white.opacity(0.10)))
-                        .foregroundStyle(.white)
-                        .buttonStyle(.plain)
-                        .padding(.top, 4)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: vpnService.isPasswordlessHelperUpToDate ? "arrow.clockwise" : "key.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(
+                                isInstallingHelper
+                                    ? "Installing Helper…"
+                                    : (vpnService.isPasswordlessHelperUpToDate
+                                        ? "Reinstall Passwordless Helper"
+                                        : (vpnService.isPasswordlessHelperInstalled
+                                            ? "Update Passwordless Helper (1-Click)"
+                                            : "Install Passwordless Helper (1-Click)"))
+                            )
+                            .font(.system(size: 11, weight: .bold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7.5)
+                        .background(
+                            Capsule().fill(
+                                vpnService.isPasswordlessHelperUpToDate
+                                    ? Color.white.opacity(0.09)
+                                    : (vpnService.isPasswordlessHelperInstalled ? Color.orange.opacity(0.24) : Color.green.opacity(0.22))
+                            )
+                        )
+                        .foregroundStyle(
+                            vpnService.isPasswordlessHelperUpToDate
+                                ? .white.opacity(0.8)
+                                : (vpnService.isPasswordlessHelperInstalled ? .orange : .green)
+                        )
                     }
+                    .buttonStyle(.plain)
+                    .disabled(isInstallingHelper)
+                    .padding(.top, 2)
                 }
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
