@@ -70,6 +70,43 @@ case "$CMD" in
         [ -n "$SB_PID" ] && rm -f "$SB_PID"
         [ -n "$OC_PID" ] && rm -f "$OC_PID"
         ;;
+    reset-network)
+        SB_PID="${1:-}"
+        OC_PID="${2:-}"
+        # 1. Force-kill all VPN processes and remove PID files
+        pkill -TERM -f "sing-box run" 2>/dev/null || true
+        pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
+        sleep 0.3
+        pkill -KILL -f "sing-box run" 2>/dev/null || true
+        pkill -KILL openconnect 2>/dev/null || true
+        [ -n "$SB_PID" ] && rm -f "$SB_PID"
+        [ -n "$OC_PID" ] && rm -f "$OC_PID"
+
+        # 2. Remove any leftover split/tunnel default routes
+        route -n delete 0.0.0.0/1 2>/dev/null || true
+        route -n delete 128.0.0.0/1 2>/dev/null || true
+        route -n delete 172.19.0.0/30 2>/dev/null || true
+        route -n delete -inet6 ::/1 2>/dev/null || true
+        route -n delete -inet6 8000::/1 2>/dev/null || true
+
+        # 3. Reset DNS, search domains, and stuck proxies on all enabled network services
+        while IFS= read -r svc; do
+            [ -z "$svc" ] && continue
+            case "$svc" in
+                "An asterisk"*|"*"*) continue ;;
+            esac
+            networksetup -setdnsservers "$svc" Empty 2>/dev/null || true
+            networksetup -setsearchdomains "$svc" Empty 2>/dev/null || true
+            networksetup -setwebproxystate "$svc" off 2>/dev/null || true
+            networksetup -setsecurewebproxystate "$svc" off 2>/dev/null || true
+            networksetup -setsocksfirewallproxystate "$svc" off 2>/dev/null || true
+            networksetup -setautoproxystate "$svc" off 2>/dev/null || true
+        done < <(networksetup -listallnetworkservices 2>/dev/null || true)
+
+        # 4. Flush macOS DNS cache and restart mDNSResponder
+        dscacheutil -flushcache 2>/dev/null || true
+        killall -HUP mDNSResponder 2>/dev/null || true
+        ;;
     *)
         echo "Unknown command: $CMD" >&2
         exit 1

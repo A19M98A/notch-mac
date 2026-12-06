@@ -61,6 +61,7 @@ struct VPNConfigWindowView: View {
     @State private var showSDRSheet: Bool = false
     @State private var sdrPops: [SDRPop] = []
     @State private var isLoadingSDR: Bool = false
+    @State private var showResetNetworkAlert: Bool = false
 
     var body: some View {
         let panelShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -182,6 +183,23 @@ struct VPNConfigWindowView: View {
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color.green.opacity(0.20)))
                             .foregroundStyle(.green)
+                    }
+
+                    if vpnService.liveStatus.connected, !vpnService.connectionHealth.badgeText.isEmpty {
+                        let hc: Color = {
+                            switch vpnService.connectionHealth {
+                            case .healthy(let ms): return ms < 250 ? .green : .yellow
+                            case .checking, .restarting: return .orange
+                            case .unhealthy: return .red
+                            case .idle: return .white.opacity(0.4)
+                            }
+                        }()
+                        Text(vpnService.connectionHealth.badgeText)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(hc.opacity(0.20)))
+                            .foregroundStyle(hc)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1219,6 +1237,131 @@ struct VPNConfigWindowView: View {
     private var settingsView: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 12) {
+                // Connection Health Watchdog & Network Recovery
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Connection Health & Recovery")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.88))
+                        Spacer()
+                        if vpnService.liveStatus.connected, !vpnService.connectionHealth.badgeText.isEmpty {
+                            let hc: Color = {
+                                switch vpnService.connectionHealth {
+                                case .healthy(let ms): return ms < 250 ? .green : .yellow
+                                case .checking, .restarting: return .orange
+                                case .unhealthy: return .red
+                                case .idle: return .white.opacity(0.5)
+                                }
+                            }()
+                            Text(vpnService.connectionHealth.badgeText)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(hc.opacity(0.20)))
+                                .foregroundStyle(hc)
+                        }
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { vpnService.store.autoReconnectEnabled },
+                        set: { vpnService.setAutoReconnect(enabled: $0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Auto-Restart Broken Connection")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Text("Verifies real HTTP 204 traffic through the tunnel (not fake TUN 0.3ms ICMP/SYN replies) and restarts VPN if unreachable.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.48))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    if vpnService.store.autoReconnectEnabled {
+                        HStack {
+                            Text("Check Interval")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.75))
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { vpnService.store.healthCheckIntervalSeconds },
+                                set: { vpnService.setHealthCheckInterval($0) }
+                            )) {
+                                Text("15s").tag(15)
+                                Text("20s").tag(20)
+                                Text("30s").tag(30)
+                                Text("60s").tag(60)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 190)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            vpnService.checkConnectionHealth(autoRestartOnFailure: true, manual: true)
+                        } label: {
+                            Label("Check & Fix Tunnel", systemImage: "waveform.path.ecg")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(Color.cyan.opacity(0.18)))
+                                .foregroundStyle(.cyan)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!vpnService.liveStatus.connected || vpnService.isBusy)
+
+                        Button {
+                            vpnService.restartActiveConnection()
+                        } label: {
+                            Label("Restart VPN", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(Color.white.opacity(0.10)))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!vpnService.liveStatus.connected || vpnService.isBusy)
+                    }
+
+                    Divider().overlay(Color.white.opacity(0.08))
+
+                    Button {
+                        showResetNetworkAlert = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(vpnService.isResettingNetwork ? "Resetting Network…" : "Kill VPN & Reset macOS Network Config")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.red.opacity(0.22)))
+                        .overlay(Capsule().stroke(Color.red.opacity(0.40), lineWidth: 1))
+                        .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vpnService.isResettingNetwork)
+
+                    Text("Force-kills sing-box & openconnect, removes leftover split routes, clears custom DNS & proxies on all interfaces, and flushes mDNSResponder.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.42))
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
+                .alert("Kill VPN & Reset Network Config?", isPresented: $showResetNetworkAlert) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("Kill & Reset", role: .destructive) {
+                        vpnService.killAndResetNetworkConfig()
+                    }
+                } message: {
+                    Text("This will force-stop all VPN processes, delete stuck VPN routes, reset DNS and proxy settings on all active network interfaces to macOS defaults, and flush the DNS cache.")
+                }
+
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Backup & Rules Import")
                         .font(.system(size: 12, weight: .bold))

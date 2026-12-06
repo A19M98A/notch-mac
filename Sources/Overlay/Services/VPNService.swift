@@ -37,10 +37,17 @@ final class VPNService: ObservableObject {
     @Published var hasPendingRuleChanges: Bool = false
     @Published var lastBypassRefreshAt: Date? = nil
     @Published var resolvedIPsByRuleID: [String: [String]] = [:]
+    @Published var connectionHealth: VPNConnectionHealth = .idle
+    @Published var lastHealthCheckAt: Date? = nil
+    @Published var isResettingNetwork: Bool = false
     @Published var feedbackMessage: String? = nil
     @Published var feedbackIsError: Bool = false
 
     private var pollTimer: Timer?
+    private var healthTimer: Timer?
+    private var isHealthCheckInFlight: Bool = false
+    private var consecutiveHealthFailures: Int = 0
+    private var lastAutoRestartAt: Date = .distantPast
     private var isRefreshInFlight: Bool = false
     private let refreshLock = NSLock()
     private static let scutilRegex = try? NSRegularExpression(pattern: #"^\s*(\*|\s)\s*\((\w+)\)\s+\S+\s+\S+\s+\([^)]*\)\s+"([^"]*)""#)
@@ -194,6 +201,33 @@ case "$CMD" in
         [ -n "$SB_PID" ] && rm -f "$SB_PID"
         [ -n "$OC_PID" ] && rm -f "$OC_PID"
         ;;
+    reset-network)
+        SB_PID="${1:-}"; OC_PID="${2:-}"
+        pkill -TERM -f "sing-box run" 2>/dev/null || true
+        pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
+        sleep 0.3
+        pkill -KILL -f "sing-box run" 2>/dev/null || true
+        pkill -KILL openconnect 2>/dev/null || true
+        [ -n "$SB_PID" ] && rm -f "$SB_PID"
+        [ -n "$OC_PID" ] && rm -f "$OC_PID"
+        route -n delete 0.0.0.0/1 2>/dev/null || true
+        route -n delete 128.0.0.0/1 2>/dev/null || true
+        route -n delete 172.19.0.0/30 2>/dev/null || true
+        route -n delete -inet6 ::/1 2>/dev/null || true
+        route -n delete -inet6 8000::/1 2>/dev/null || true
+        while IFS= read -r svc; do
+            [ -z "$svc" ] && continue
+            case "$svc" in "An asterisk"*|"*"*) continue ;; esac
+            networksetup -setdnsservers "$svc" Empty 2>/dev/null || true
+            networksetup -setsearchdomains "$svc" Empty 2>/dev/null || true
+            networksetup -setwebproxystate "$svc" off 2>/dev/null || true
+            networksetup -setsecurewebproxystate "$svc" off 2>/dev/null || true
+            networksetup -setsocksfirewallproxystate "$svc" off 2>/dev/null || true
+            networksetup -setautoproxystate "$svc" off 2>/dev/null || true
+        done < <(networksetup -listallnetworkservices 2>/dev/null || true)
+        dscacheutil -flushcache 2>/dev/null || true
+        killall -HUP mDNSResponder 2>/dev/null || true
+        ;;
     *)
         exit 1
         ;;
@@ -208,10 +242,12 @@ esac
             self?.refresh()
         }
         pollTimer?.tolerance = 1.5
+        syncHealthWatchdogTimer()
     }
 
     deinit {
         pollTimer?.invalidate()
+        healthTimer?.invalidate()
     }
 
     // MARK: - Persistence
@@ -330,7 +366,17 @@ esac
                     self.systemVPNs = neList
                 }
                 if self.liveStatus != status {
+                    let wasConnected = self.liveStatus.connected
                     self.liveStatus = status
+                    if !status.connected {
+                        self.connectionHealth = .idle
+                        self.consecutiveHealthFailures = 0
+                    } else if !wasConnected {
+                        // Run an initial real tunnel check shortly after connecting
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self = self] in
+                            self?.checkConnectionHealth(autoRestartOnFailure: false)
+                        }
+                    }
                 }
                 if status.connected, let activeID = status.activeServerID, self.store.selectedServerID != activeID {
                     self.store.selectedServerID = activeID
@@ -874,7 +920,146 @@ esac
         setFeedback(importedCount > 0 ? "Copied \(importedCount) bypass rule\(importedCount == 1 ? "" : "s") from ocpanel" : "All ocpanel bypass rules already copied")
     }
 
-    // MARK: - Real TCP Ping Tester
+    // MARK: - Real End-to-End Tunnel Health Monitor & Auto-Restart Watchdog
+
+    func setAutoReconnect(enabled: Bool) {
+        store.autoReconnectEnabled = enabled
+        saveStore()
+        syncHealthWatchdogTimer()
+        if enabled && liveStatus.connected {
+            checkConnectionHealth(autoRestartOnFailure: true)
+        }
+    }
+
+    func setHealthCheckInterval(_ seconds: Int) {
+        store.healthCheckIntervalSeconds = max(10, min(120, seconds))
+        saveStore()
+        syncHealthWatchdogTimer()
+    }
+
+    private func syncHealthWatchdogTimer() {
+        healthTimer?.invalidate()
+        healthTimer = nil
+        guard store.autoReconnectEnabled else { return }
+        let interval = TimeInterval(max(10, store.healthCheckIntervalSeconds))
+        healthTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            guard let self, self.liveStatus.connected, !self.isBusy, !self.isResettingNetwork else { return }
+            self.checkConnectionHealth(autoRestartOnFailure: true)
+        }
+        healthTimer?.tolerance = 2.0
+    }
+
+    /// Probes real end-to-end internet connectivity through the active VPN tunnel using HTTP 204 endpoints.
+    /// Unlike ICMP `ping` or raw TCP SYN (which sing-box TUN locally ACKs in ~0.3-1ms even when SSH/proxy is dead),
+    /// an HTTP 204 response proves packets actually crossed the remote VPN server and returned.
+    func checkConnectionHealth(autoRestartOnFailure: Bool = false, manual: Bool = false) {
+        guard liveStatus.connected else {
+            connectionHealth = .idle
+            if manual { setFeedback("VPN is disconnected") }
+            return
+        }
+        guard !isHealthCheckInFlight, !isBusy, !isResettingNetwork else { return }
+        isHealthCheckInFlight = true
+        connectionHealth = .checking
+
+        measureEndToEndTunnelLatency { [weak self] latencyMs, errorReason in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isHealthCheckInFlight = false
+                self.lastHealthCheckAt = Date()
+
+                guard self.liveStatus.connected else {
+                    self.connectionHealth = .idle
+                    return
+                }
+
+                if let ms = latencyMs {
+                    self.consecutiveHealthFailures = 0
+                    self.connectionHealth = .healthy(latencyMs: ms)
+                    if let activeID = self.liveStatus.activeServerID {
+                        self.pings[activeID] = ms
+                    }
+                    if manual {
+                        self.setFeedback("Tunnel healthy · \(ms)ms real RTT")
+                    }
+                } else {
+                    self.consecutiveHealthFailures += 1
+                    let reason = errorReason ?? "Tunnel unreachable"
+                    self.connectionHealth = .unhealthy(reason: reason)
+                    if let activeID = self.liveStatus.activeServerID {
+                        self.pings[activeID] = -1
+                    }
+
+                    let shouldRestart = autoRestartOnFailure && (manual || self.consecutiveHealthFailures >= 2)
+                    let cooldownElapsed = Date().timeIntervalSince(self.lastAutoRestartAt) >= 25.0
+                    if shouldRestart && cooldownElapsed {
+                        self.lastAutoRestartAt = Date()
+                        self.consecutiveHealthFailures = 0
+                        self.restartActiveConnection(reason: "Connection broken — restarting VPN…")
+                    } else if manual {
+                        self.setFeedback("Tunnel check failed: \(reason)", isError: true)
+                    }
+                }
+            }
+        }
+    }
+
+    func restartActiveConnection(reason: String = "Restarting VPN connection…") {
+        guard let activeID = liveStatus.activeServerID,
+              let srv = allServers.first(where: { $0.id == activeID }) else {
+            if let sel = selectedServer {
+                connectionHealth = .restarting
+                setFeedback(reason)
+                connectServer(sel)
+            } else {
+                setFeedback("No active server to restart", isError: true)
+            }
+            return
+        }
+        connectionHealth = .restarting
+        setFeedback(reason)
+        connectServer(srv)
+    }
+
+    /// Performs a real no-cache HTTP 204 request to measure true end-to-end RTT through the tunnel.
+    private func measureEndToEndTunnelLatency(completion: @escaping (Int?, String?) -> Void) {
+        let urls = [
+            URL(string: "http://connectivitycheck.gstatic.com/generate_204")!,
+            URL(string: "http://cp.cloudflare.com/generate_204")!
+        ]
+
+        func attempt(_ index: Int) {
+            guard index < urls.count else {
+                completion(nil, "No response through tunnel")
+                return
+            }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            cfg.timeoutIntervalForRequest = 5.0
+            cfg.timeoutIntervalForResource = 5.5
+            cfg.httpShouldSetCookies = false
+            let session = URLSession(configuration: cfg)
+            var req = URLRequest(url: urls[index], cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5.0)
+            req.httpMethod = "GET"
+            let start = CFAbsoluteTimeGetCurrent()
+
+            session.dataTask(with: req) { _, response, error in
+                session.finishTasksAndInvalidate()
+                if let http = response as? HTTPURLResponse, (200...399).contains(http.statusCode) {
+                    let ms = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0))
+                    completion(ms, nil)
+                } else if index + 1 < urls.count {
+                    attempt(index + 1)
+                } else {
+                    completion(nil, error?.localizedDescription ?? "Timeout")
+                }
+            }.resume()
+        }
+
+        attempt(0)
+    }
+
+    // MARK: - Real Latency Ping Tester (Tunnel-Aware & SSH Banner-Aware)
 
     func pingAllServers() {
         guard !isPinging else { return }
@@ -885,7 +1070,7 @@ esac
 
         for srv in targets {
             group.enter()
-            measureTCPPing(host: srv.address, port: srv.port) { [weak self] ms in
+            measureServerLatency(srv) { [weak self] ms in
                 DispatchQueue.main.async {
                     self?.pings[srv.id] = ms
                 }
@@ -901,7 +1086,7 @@ esac
     func pingServers(in groupID: String) {
         let targets = store.servers.filter { $0.groupID == groupID && !$0.address.isEmpty && $0.port > 0 }
         for srv in targets {
-            measureTCPPing(host: srv.address, port: srv.port) { [weak self] ms in
+            measureServerLatency(srv) { [weak self] ms in
                 DispatchQueue.main.async {
                     self?.pings[srv.id] = ms
                 }
@@ -909,7 +1094,30 @@ esac
         }
     }
 
-    private func measureTCPPing(host: String, port: Int, completion: @escaping (Int) -> Void) {
+    private func measureServerLatency(_ srv: VPNServerConfig, completion: @escaping (Int) -> Void) {
+        // For the currently connected server, measure true end-to-end tunnel RTT via HTTP 204
+        // (avoids sing-box TUN local 1ms SYN-ACK illusion)
+        if isServerConnected(srv) {
+            measureEndToEndTunnelLatency { [weak self] ms, reason in
+                DispatchQueue.main.async {
+                    if let ms {
+                        self?.connectionHealth = .healthy(latencyMs: ms)
+                    } else {
+                        self?.connectionHealth = .unhealthy(reason: reason ?? "Unreachable")
+                    }
+                    self?.lastHealthCheckAt = Date()
+                }
+                completion(ms ?? -1)
+            }
+            return
+        }
+
+        // For SSH servers, wait for the remote `SSH-2.0-...` banner so local TUN SYN-ACK doesn't report 1ms
+        let waitForBanner = (srv.proto == .ssh)
+        measureTCPPing(host: srv.address, port: srv.port, waitForFirstByte: waitForBanner, completion: completion)
+    }
+
+    private func measureTCPPing(host: String, port: Int, waitForFirstByte: Bool = false, completion: @escaping (Int) -> Void) {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(max(1, min(65535, port)))) else {
             completion(-1)
             return
@@ -931,8 +1139,19 @@ esac
         conn.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
-                finish(max(1, ms))
+                if waitForFirstByte {
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 32) { data, _, _, err in
+                        if err == nil, let data, !data.isEmpty {
+                            let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+                            finish(max(1, ms))
+                        } else {
+                            finish(-1)
+                        }
+                    }
+                } else {
+                    let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+                    finish(max(1, ms))
+                }
             case .failed, .cancelled:
                 finish(-1)
             default:
@@ -942,7 +1161,7 @@ esac
 
         let queue = DispatchQueue(label: "overlay.ping.\(UUID().uuidString)")
         conn.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 3.0) {
+        queue.asyncAfter(deadline: .now() + 3.5) {
             finish(-1)
         }
     }
@@ -1066,9 +1285,39 @@ esac
         }
     }
 
+    /// Force-kills all VPN daemons, removes leftover split-tunnel routes, resets DNS/proxies
+    /// on all macOS network services back to system defaults, and flushes mDNSResponder.
+    func killAndResetNetworkConfig() {
+        guard !isResettingNetwork else { return }
+        isResettingNetwork = true
+        isBusy = true
+        clearActiveSession()
+        connectionHealth = .idle
+        consecutiveHealthFailures = 0
+        setFeedback("Killing VPN & resetting macOS network config…")
+
+        // Also stop any connected macOS NetworkExtension VPNs first
+        let connectedNEs = systemVPNs.filter { $0.extraArgs == "Connected" }.compactMap(\.serviceName)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            for svc in connectedNEs {
+                _ = self.runProcess(executable: "/usr/sbin/scutil", arguments: ["--nc", "stop", svc])
+            }
+            DispatchQueue.main.async {
+                self.runPrivilegedCoreAction(
+                    command: "reset-network",
+                    args: [self.singBoxPIDFile, self.openConnectPIDFile],
+                    successMessage: "VPN killed & macOS network config reset to clean defaults"
+                ) {
+                    self.isResettingNetwork = false
+                }
+            }
+        }
+    }
+
     // MARK: - Privileged Core Runner (Passwordless sudoers helper -> fallback macOS admin prompt)
 
-    private func runPrivilegedCoreAction(command: String, args: [String], successMessage: String) {
+    private func runPrivilegedCoreAction(command: String, args: [String], successMessage: String, onComplete: (() -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
 
@@ -1097,6 +1346,7 @@ esac
             Thread.sleep(forTimeInterval: 0.9)
             DispatchQueue.main.async {
                 self.isBusy = false
+                onComplete?()
                 if rc == 0 {
                     self.setFeedback(successMessage, isError: false)
                 } else {
@@ -1127,6 +1377,9 @@ esac
         case "stop-all":
             let sbPid = args[0], ocPid = args[1]
             return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid))"
+        case "reset-network":
+            let sbPid = args[0], ocPid = args[1]
+            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; sleep 0.3; pkill -KILL -f 'sing-box run' 2>/dev/null || true; pkill -KILL openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid)); route -n delete 0.0.0.0/1 2>/dev/null || true; route -n delete 128.0.0.0/1 2>/dev/null || true; route -n delete 172.19.0.0/30 2>/dev/null || true; route -n delete -inet6 ::/1 2>/dev/null || true; route -n delete -inet6 8000::/1 2>/dev/null || true; networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\\*' | while IFS= read -r svc; do [ -n \"$svc\" ] || continue; networksetup -setdnsservers \"$svc\" Empty 2>/dev/null || true; networksetup -setsearchdomains \"$svc\" Empty 2>/dev/null || true; networksetup -setwebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsecurewebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsocksfirewallproxystate \"$svc\" off 2>/dev/null || true; networksetup -setautoproxystate \"$svc\" off 2>/dev/null || true; done; dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
         default:
             return "true"
         }

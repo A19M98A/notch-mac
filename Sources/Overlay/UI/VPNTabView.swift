@@ -3,17 +3,27 @@ import SwiftUI
 struct VPNTabView: View {
     @EnvironmentObject var vpnService: VPNService
     @EnvironmentObject var appState: AppState
+    @State private var confirmNetworkReset: Bool = false
+
+    private var healthColor: Color {
+        switch vpnService.connectionHealth {
+        case .healthy(let ms): return ms < 250 ? .green : .yellow
+        case .checking, .restarting: return .orange
+        case .unhealthy: return .red
+        case .idle: return .white.opacity(0.4)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 8) {
             // Compact Live Status Bar
             HStack(spacing: 10) {
                 Circle()
-                    .fill(vpnService.liveStatus.connected ? Color.green : Color.white.opacity(0.3))
+                    .fill(vpnService.liveStatus.connected ? (vpnService.connectionHealth == .idle ? Color.green : healthColor) : Color.white.opacity(0.3))
                     .frame(width: 8, height: 8)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Text(vpnService.liveStatus.connected ? vpnService.liveStatus.providerLabel : "VPN Disconnected")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(.white)
@@ -27,16 +37,25 @@ struct VPNTabView: View {
                                 .background(Capsule().fill(Color.green.opacity(0.20)))
                                 .foregroundStyle(.green)
                         }
+
+                        if vpnService.liveStatus.connected, !vpnService.connectionHealth.badgeText.isEmpty {
+                            Text(vpnService.connectionHealth.badgeText)
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(healthColor.opacity(0.20)))
+                                .foregroundStyle(healthColor)
+                        }
                     }
 
-                    Text("\(vpnService.store.mode.shortTitle) · \(vpnService.activeRules.filter { $0.enabled }.count) rules")
+                    Text("\(vpnService.store.mode.shortTitle) · \(vpnService.activeRules.filter { $0.enabled }.count) rules\(vpnService.store.autoReconnectEnabled ? " · Watchdog ON" : "")")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.5))
                 }
 
                 Spacer()
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     if vpnService.liveStatus.connected {
                         Button {
                             vpnService.disconnectActive()
@@ -50,6 +69,18 @@ struct VPNTabView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(vpnService.isBusy)
+
+                        NotchIconCircleButton(
+                            symbol: "waveform.path.ecg",
+                            activeColor: healthColor,
+                            isActive: vpnService.connectionHealth == .checking || vpnService.connectionHealth == .restarting,
+                            size: 23,
+                            iconSize: 10
+                        ) {
+                            vpnService.checkConnectionHealth(autoRestartOnFailure: true, manual: true)
+                        }
+                        .disabled(vpnService.isBusy)
+                        .help("Check real tunnel health (auto-restarts if broken)")
                     }
 
                     Button {
@@ -91,7 +122,27 @@ struct VPNTabView: View {
                     ) {
                         vpnService.pingAllServers()
                     }
-                    .help("Ping all servers")
+                    .help("Measure real latency for all servers")
+
+                    NotchIconCircleButton(
+                        symbol: "wifi.exclamationmark",
+                        activeColor: .red,
+                        isActive: vpnService.isResettingNetwork || confirmNetworkReset,
+                        size: 23,
+                        iconSize: 10
+                    ) {
+                        if confirmNetworkReset {
+                            confirmNetworkReset = false
+                            vpnService.killAndResetNetworkConfig()
+                        } else {
+                            confirmNetworkReset = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+                                confirmNetworkReset = false
+                            }
+                        }
+                    }
+                    .disabled(vpnService.isResettingNetwork)
+                    .help(confirmNetworkReset ? "Click again to kill VPN & reset macOS network config" : "Kill VPN & reset system network config")
                 }
             }
             .padding(.horizontal, 10)
@@ -102,6 +153,39 @@ struct VPNTabView: View {
                 fillOpacity: vpnService.liveStatus.connected ? 0.11 : 0.055,
                 strokeOpacity: vpnService.liveStatus.connected ? 0.25 : 0.08
             )
+
+            if confirmNetworkReset {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.red)
+                    Text("Kill all VPN processes & reset macOS DNS/routes/proxies?")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Cancel") {
+                        confirmNetworkReset = false
+                    }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .buttonStyle(.plain)
+
+                    Button("Reset Now") {
+                        confirmNetworkReset = false
+                        vpnService.killAndResetNetworkConfig()
+                    }
+                    .font(.system(size: 9.5, weight: .bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.red.opacity(0.85)))
+                    .foregroundStyle(.white)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.16)))
+            }
 
             if let msg = vpnService.feedbackMessage {
                 Text(msg)

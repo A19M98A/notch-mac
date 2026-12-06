@@ -336,6 +336,29 @@ struct VPNRule: Identifiable, Codable, Equatable {
     }
 }
 
+enum VPNConnectionHealth: Equatable {
+    case idle
+    case checking
+    case healthy(latencyMs: Int)
+    case unhealthy(reason: String)
+    case restarting
+
+    var badgeText: String {
+        switch self {
+        case .idle: return ""
+        case .checking: return "Checking…"
+        case .healthy(let ms): return "\(ms)ms"
+        case .unhealthy: return "No Internet"
+        case .restarting: return "Restarting…"
+        }
+    }
+
+    var isHealthy: Bool {
+        if case .healthy = self { return true }
+        return false
+    }
+}
+
 struct VPNStoreData: Codable {
     var servers: [VPNServerConfig] = []
     var subscriptions: [VPNSubscription] = []
@@ -343,4 +366,20 @@ struct VPNStoreData: Codable {
     var bypassRules: [VPNRule] = []
     var vpnRules: [VPNRule] = []
     var selectedServerID: String? = nil
+    var autoReconnectEnabled: Bool = false
+    var healthCheckIntervalSeconds: Int = 20
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        servers = try c.decodeIfPresent([VPNServerConfig].self, forKey: .servers) ?? []
+        subscriptions = try c.decodeIfPresent([VPNSubscription].self, forKey: .subscriptions) ?? []
+        mode = try c.decodeIfPresent(VPNRouteMode.self, forKey: .mode) ?? .vpnDefault
+        bypassRules = try c.decodeIfPresent([VPNRule].self, forKey: .bypassRules) ?? []
+        vpnRules = try c.decodeIfPresent([VPNRule].self, forKey: .vpnRules) ?? []
+        selectedServerID = try c.decodeIfPresent(String.self, forKey: .selectedServerID)
+        autoReconnectEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReconnectEnabled) ?? false
+        healthCheckIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .healthCheckIntervalSeconds) ?? 20
+    }
 }
