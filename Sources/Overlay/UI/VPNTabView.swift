@@ -48,9 +48,19 @@ struct VPNTabView: View {
                         }
                     }
 
-                    Text("\(vpnService.store.mode.shortTitle) · \(vpnService.activeRules.filter { $0.enabled }.count) rules\(vpnService.store.autoReconnectEnabled ? " · Watchdog ON" : "")")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.5))
+                    HStack(spacing: 5) {
+                        Text("\(vpnService.store.mode.shortTitle) · \(vpnService.activeRules.filter { $0.enabled }.count) rules\(vpnService.store.autoReconnectEnabled ? " · Watchdog ON" : "")")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .lineLimit(1)
+
+                        if let usageText = vpnService.activeSubscription?.compactUsageSummary {
+                            Text("· \(usageText)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.cyan.opacity(0.9))
+                                .lineLimit(1)
+                        }
+                    }
                 }
 
                 Spacer()

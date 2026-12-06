@@ -106,6 +106,76 @@ struct VPNSubscription: Identifiable, Codable, Equatable {
     var name: String
     var url: String
     var lastUpdated: Date? = nil
+    var uploadBytes: Int64? = nil
+    var downloadBytes: Int64? = nil
+    var totalBytes: Int64? = nil
+    var expireTimestamp: Int64? = nil
+
+    var hasUsageInfo: Bool {
+        uploadBytes != nil || downloadBytes != nil || totalBytes != nil || expireTimestamp != nil
+    }
+
+    var usedBytes: Int64 {
+        max(0, (uploadBytes ?? 0) + (downloadBytes ?? 0))
+    }
+
+    var remainingBytes: Int64? {
+        guard let total = totalBytes, total > 0 else { return nil }
+        return max(0, total - usedBytes)
+    }
+
+    var usageFraction: Double? {
+        guard let total = totalBytes, total > 0 else { return nil }
+        return min(1.0, max(0.0, Double(usedBytes) / Double(total)))
+    }
+
+    var expireDate: Date? {
+        guard let ts = expireTimestamp, ts > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(ts))
+    }
+
+    var isExpired: Bool {
+        guard let exp = expireDate else { return false }
+        return exp < Date()
+    }
+
+    var remainingTimeText: String? {
+        guard let exp = expireDate else { return nil }
+        let secs = exp.timeIntervalSinceNow
+        if secs <= 0 { return "Expired" }
+        let days = Int(secs / 86400)
+        if days >= 1 { return "\(days)d left" }
+        let hours = max(1, Int(secs / 3600))
+        return "\(hours)h left"
+    }
+
+    static func formatBytes(_ bytes: Int64) -> String {
+        let b = Double(max(0, bytes))
+        let gb = b / 1_073_741_824.0
+        if gb >= 1.0 {
+            return gb >= 100 ? String(format: "%.0f GB", gb) : String(format: "%.2f GB", gb)
+        }
+        let mb = b / 1_048_576.0
+        if mb >= 1.0 {
+            return String(format: "%.1f MB", mb)
+        }
+        let kb = b / 1024.0
+        return String(format: "%.0f KB", kb)
+    }
+
+    var compactUsageSummary: String? {
+        guard hasUsageInfo else { return nil }
+        var parts: [String] = []
+        if let rem = remainingBytes {
+            parts.append("\(Self.formatBytes(rem)) left")
+        } else if usedBytes > 0 {
+            parts.append("\(Self.formatBytes(usedBytes)) used")
+        }
+        if let timeText = remainingTimeText {
+            parts.append(timeText)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 }
 
 enum VPNRouteMode: String, Codable, CaseIterable, Identifiable {

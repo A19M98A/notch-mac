@@ -77,6 +77,14 @@ final class VPNService: ObservableObject {
         return allServers.first
     }
 
+    var activeSubscription: VPNSubscription? {
+        guard let activeID = liveStatus.activeServerID,
+              let srv = allServers.first(where: { $0.id == activeID }) else {
+            return nil
+        }
+        return store.subscriptions.first(where: { $0.id == srv.groupID })
+    }
+
     var singBoxBinaryPath: String? {
         for p in ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box", "/usr/bin/sing-box"] {
             if fm.isExecutableFile(atPath: p) { return p }
@@ -506,16 +514,20 @@ esac
             url: trimmedURL
         )
 
-        fetchSubscriptionServers(url: parsedURL, groupID: sub.id) { [weak self] servers, profileTitle, error in
+        fetchSubscriptionServers(url: parsedURL, groupID: sub.id) { [weak self] servers, meta, error in
             guard let self else { return }
             if let error {
                 completion(false, error)
                 return
             }
             var savedSub = sub
-            if trimmedName.isEmpty, let title = profileTitle, !title.isEmpty {
+            if trimmedName.isEmpty, let title = meta.profileTitle, !title.isEmpty {
                 savedSub.name = title
             }
+            savedSub.uploadBytes = meta.uploadBytes
+            savedSub.downloadBytes = meta.downloadBytes
+            savedSub.totalBytes = meta.totalBytes
+            savedSub.expireTimestamp = meta.expireTimestamp
             savedSub.lastUpdated = Date()
             self.store.subscriptions.append(savedSub)
             self.store.servers.append(contentsOf: servers)
@@ -530,7 +542,7 @@ esac
     func updateSubscription(_ sub: VPNSubscription) {
         guard let url = URL(string: sub.url) else { return }
         setFeedback("Updating \(sub.name)…")
-        fetchSubscriptionServers(url: url, groupID: sub.id) { [weak self] servers, _, error in
+        fetchSubscriptionServers(url: url, groupID: sub.id) { [weak self] servers, meta, error in
             guard let self else { return }
             if let error {
                 self.setFeedback(error, isError: true)
@@ -539,6 +551,13 @@ esac
             self.store.servers.removeAll { $0.groupID == sub.id }
             self.store.servers.append(contentsOf: servers)
             if let idx = self.store.subscriptions.firstIndex(where: { $0.id == sub.id }) {
+                if let title = meta.profileTitle, !title.isEmpty, self.store.subscriptions[idx].name == (url.host ?? "") {
+                    self.store.subscriptions[idx].name = title
+                }
+                self.store.subscriptions[idx].uploadBytes = meta.uploadBytes
+                self.store.subscriptions[idx].downloadBytes = meta.downloadBytes
+                self.store.subscriptions[idx].totalBytes = meta.totalBytes
+                self.store.subscriptions[idx].expireTimestamp = meta.expireTimestamp
                 self.store.subscriptions[idx].lastUpdated = Date()
             }
             self.saveStore()
@@ -1456,40 +1475,65 @@ esac
 
     // MARK: - Helpers
 
-    private func fetchSubscriptionServers(url: URL, groupID: String, completion: @escaping ([VPNServerConfig], String?, String?) -> Void) {
+    private struct SubscriptionMeta {
+        var profileTitle: String? = nil
+        var uploadBytes: Int64? = nil
+        var downloadBytes: Int64? = nil
+        var totalBytes: Int64? = nil
+        var expireTimestamp: Int64? = nil
+    }
+
+    private func fetchSubscriptionServers(url: URL, groupID: String, completion: @escaping ([VPNServerConfig], SubscriptionMeta, String?) -> Void) {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue("v2rayN/6.0", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { data, response, error in
             DispatchQueue.main.async {
                 if let error {
-                    completion([], nil, error.localizedDescription)
+                    completion([], SubscriptionMeta(), error.localizedDescription)
                     return
                 }
                 guard let data, let body = String(data: data, encoding: .utf8) else {
-                    completion([], nil, "Empty subscription response")
+                    completion([], SubscriptionMeta(), "Empty subscription response")
                     return
                 }
-                var profileTitle: String? = nil
+                var meta = SubscriptionMeta()
                 if let http = response as? HTTPURLResponse {
                     for (k, v) in http.allHeaderFields {
                         let key = String(describing: k).lowercased()
+                        let val = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
                         if key == "profile-title" {
-                            let val = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
                             if val.lowercased().hasPrefix("base64:"),
                                let rawB64 = Data(base64Encoded: String(val.dropFirst(7))),
                                let decoded = String(data: rawB64, encoding: .utf8) {
-                                profileTitle = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                                meta.profileTitle = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
                             } else if !val.isEmpty {
-                                profileTitle = val
+                                meta.profileTitle = val
+                            }
+                        } else if key == "subscription-userinfo" {
+                            // Standard format: upload=123; download=456; total=107374182400; expire=1799999999
+                            for part in val.split(separator: ";") {
+                                let kv = part.split(separator: "=", maxSplits: 1)
+                                guard kv.count == 2 else { continue }
+                                let field = kv[0].trimmingCharacters(in: .whitespaces).lowercased()
+                                let numStr = kv[1].trimmingCharacters(in: .whitespaces)
+                                let num = Int64(numStr) ?? Int64(Double(numStr) ?? -1)
+                                guard num >= 0 else { continue }
+                                switch field {
+                                case "upload": meta.uploadBytes = num
+                                case "download": meta.downloadBytes = num
+                                case "total": meta.totalBytes = num
+                                case "expire": meta.expireTimestamp = num
+                                default: break
+                                }
                             }
                         }
                     }
                 }
                 let servers = VPNURIParser.parseMany(body, groupID: groupID)
                 if servers.isEmpty {
-                    completion([], profileTitle, "No valid servers found in subscription")
+                    completion([], meta, "No valid servers found in subscription")
                 } else {
-                    completion(servers, profileTitle, nil)
+                    completion(servers, meta, nil)
                 }
             }
         }.resume()

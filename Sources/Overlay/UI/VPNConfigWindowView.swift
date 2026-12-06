@@ -379,72 +379,78 @@ struct VPNConfigWindowView: View {
         let isCollapsed = collapsedGroups.contains(id)
 
         VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        if isCollapsed { collapsedGroups.remove(id) } else { collapsedGroups.insert(id) }
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if isCollapsed { collapsedGroups.remove(id) } else { collapsedGroups.insert(id) }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .frame(width: 12)
+
+                            Text(title)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.white)
+
+                            Text("\(count)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.white.opacity(0.10)))
+                                .foregroundStyle(.white.opacity(0.7))
+
+                            Text(subtitle)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.4))
+                                .lineLimit(1)
+
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
                     }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.55))
-                            .frame(width: 12)
+                    .buttonStyle(.plain)
 
-                        Text(title)
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white)
+                    if let sub = subscription {
+                        Button { vpnService.updateSubscription(sub) } label: {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Update subscription & refresh usage")
 
-                        Text("\(count)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.white.opacity(0.10)))
-                            .foregroundStyle(.white.opacity(0.7))
+                        Button { vpnService.pingServers(in: sub.id) } label: {
+                            Image(systemName: "speedometer")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Ping group")
 
-                        Text(subtitle)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.4))
-                            .lineLimit(1)
-
-                        Spacer()
+                        Button { vpnService.deleteSubscription(sub) } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.red.opacity(0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Delete subscription")
+                    } else if id == "local" && !servers.isEmpty {
+                        Button { vpnService.pingServers(in: "local") } label: {
+                            Image(systemName: "speedometer")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Ping local configs")
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
 
-                if let sub = subscription {
-                    Button { vpnService.updateSubscription(sub) } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Update subscription")
-
-                    Button { vpnService.pingServers(in: sub.id) } label: {
-                        Image(systemName: "speedometer")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.cyan)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Ping group")
-
-                    Button { vpnService.deleteSubscription(sub) } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.red.opacity(0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Delete subscription")
-                } else if id == "local" && !servers.isEmpty {
-                    Button { vpnService.pingServers(in: "local") } label: {
-                        Image(systemName: "speedometer")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.cyan)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Ping local configs")
+                if let sub = subscription, sub.hasUsageInfo {
+                    subscriptionUsageBar(sub)
                 }
             }
             .padding(.horizontal, 12)
@@ -460,6 +466,64 @@ struct VPNConfigWindowView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func subscriptionUsageBar(_ sub: VPNSubscription) -> some View {
+        let fraction = sub.usageFraction
+        let barColor: Color = {
+            if sub.isExpired { return .red }
+            if let f = fraction {
+                if f >= 0.90 { return .red }
+                if f >= 0.75 { return .orange }
+            }
+            return .cyan
+        }()
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if let total = sub.totalBytes, total > 0 {
+                    Text("Used \(VPNSubscription.formatBytes(sub.usedBytes)) / \(VPNSubscription.formatBytes(total))")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.78))
+                } else {
+                    Text("Used \(VPNSubscription.formatBytes(sub.usedBytes)) · Unlimited")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.78))
+                }
+
+                Spacer()
+
+                if let rem = sub.remainingBytes {
+                    Text("\(VPNSubscription.formatBytes(rem)) left")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(barColor)
+                }
+
+                if let timeText = sub.remainingTimeText {
+                    Text(timeText)
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(sub.isExpired ? Color.red.opacity(0.22) : Color.white.opacity(0.09)))
+                        .foregroundStyle(sub.isExpired ? .red : .white.opacity(0.75))
+                }
+            }
+
+            if let f = fraction {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.10))
+                        Capsule()
+                            .fill(barColor)
+                            .frame(width: max(3, geo.size.width * CGFloat(f)))
+                    }
+                }
+                .frame(height: 4)
+            }
+        }
+        .padding(.top, 2)
     }
 
     private func notchServerRow(_ srv: VPNServerConfig) -> some View {
