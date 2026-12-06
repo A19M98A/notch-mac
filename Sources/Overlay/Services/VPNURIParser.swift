@@ -259,6 +259,9 @@ enum VPNURIParser {
             ["action": "sniff"],
             ["protocol": "dns", "action": "hijack-dns"],
             ["port": 53, "action": "hijack-dns"],
+            // Intercept ISP DNS-poisoning sinkhole IPs (10.10.34.34-36) BEFORE `ip_is_private: true`
+            // so stale pre-VPN cached lookups (e.g. youtube.com -> 10.10.34.36) still route via proxy using sniffed SNI.
+            ["ip_cidr": ["10.10.34.34/32", "10.10.34.35/32", "10.10.34.36/32"], "outbound": "proxy"],
             ["ip_is_private": true, "outbound": "direct"]
         ]
 

@@ -179,6 +179,8 @@ case "$CMD" in
         SB_PID=$!
         disown "$SB_PID" 2>/dev/null || true
         echo "$SB_PID" > "$PID_FILE"
+        dscacheutil -flushcache 2>/dev/null || true
+        killall -HUP mDNSResponder 2>/dev/null || true
         ;;
     start-openconnect)
         BIN="$1"; PID_FILE="$2"; SERVER="$3"; USER_NAME="${4:-}"; PASSWORD="${5:-}"; EXTRA_ARGS="${6:-}"; LOG_FILE="${7:-/tmp/overlay-openconnect.log}"
@@ -1430,7 +1432,7 @@ esac
         switch command {
         case "start-singbox":
             let bin = args[0], cfg = args[1], pidF = args[2], logF = args[3]
-            return "if [ -f \(q(pidF)) ]; then kill $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; \(q(bin)) check -c \(q(cfg)) && (trap '' HUP; \(q(bin)) run -c \(q(cfg)) >> \(q(logF)) 2>&1 < /dev/null & echo $! > \(q(pidF)))"
+            return "if [ -f \(q(pidF)) ]; then kill $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; \(q(bin)) check -c \(q(cfg)) && (trap '' HUP; \(q(bin)) run -c \(q(cfg)) >> \(q(logF)) 2>&1 < /dev/null & echo $! > \(q(pidF))); dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
         case "start-openconnect":
             let bin = args[0], pidF = args[1], srv = args[2], usr = args[3], pw = args[4], extra = args[5]
             let logF = args.count > 6 ? args[6] : "/tmp/overlay-openconnect.log"

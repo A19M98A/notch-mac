@@ -25,6 +25,9 @@ case "$CMD" in
         SB_PID=$!
         disown "$SB_PID" 2>/dev/null || true
         echo "$SB_PID" > "$PID_FILE"
+        # Flush stale pre-VPN DNS cache (e.g. poisoned 10.10.34.34-36 entries)
+        dscacheutil -flushcache 2>/dev/null || true
+        killall -HUP mDNSResponder 2>/dev/null || true
         ;;
     start-openconnect)
         BIN="$1"
