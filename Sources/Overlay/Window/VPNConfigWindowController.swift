@@ -7,16 +7,16 @@ final class VPNConfigWindowController: NSWindowController {
     static func show(vpnService: VPNService) {
         vpnService.refresh()
         if let existing = shared, let window = existing.window {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            DockActivationManager.shared.present(window)
             return
         }
 
         let controller = VPNConfigWindowController(vpnService: vpnService)
         shared = controller
-        NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        if let window = controller.window {
+            DockActivationManager.shared.present(window)
+        }
     }
 
     private init(vpnService: VPNService) {
@@ -26,7 +26,7 @@ final class VPNConfigWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        window.title = ""
+        window.title = "NotchPulse VPN"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isOpaque = false

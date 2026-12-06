@@ -8,16 +8,16 @@ final class SettingsWindowController: NSWindowController {
 
     static func show(appState: AppState) {
         if let existing = shared, let window = existing.window {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            DockActivationManager.shared.present(window)
             return
         }
 
         let controller = SettingsWindowController(appState: appState)
         shared = controller
-        NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        if let window = controller.window {
+            DockActivationManager.shared.present(window)
+        }
     }
 
     private init(appState: AppState) {
@@ -27,7 +27,7 @@ final class SettingsWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        window.title = ""
+        window.title = "NotchPulse Settings"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isOpaque = false

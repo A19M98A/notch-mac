@@ -14,6 +14,67 @@ struct OverlayMain {
     }
 }
 
+/// Dynamically switches NotchPulse between `.regular` (visible in Dock & Cmd+Tab) when any
+/// full panel window (VPN Manager, Settings, PairPlay Studio) is open, and `.accessory` when
+/// only the Notch / HUD is active.
+final class DockActivationManager {
+    static let shared = DockActivationManager()
+
+    private let trackedWindows = NSHashTable<NSWindow>.weakObjects()
+    private var observedWindowNumbers: Set<Int> = []
+
+    private init() {}
+
+    func present(_ window: NSWindow) {
+        if !trackedWindows.contains(window) {
+            trackedWindows.add(window)
+        }
+        let num = window.windowNumber
+        if !observedWindowNumbers.contains(num) {
+            observedWindowNumbers.insert(num)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleWindowWillClose(_:)),
+                name: NSWindow.willCloseNotification,
+                object: window
+            )
+        }
+
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func bringOpenWindowsToFront() -> Bool {
+        let open = trackedWindows.allObjects.filter { $0.isVisible || $0.isMiniaturized }
+        guard !open.isEmpty else { return false }
+        for w in open {
+            if w.isMiniaturized { w.deminiaturize(nil) }
+            w.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+
+    @objc private func handleWindowWillClose(_ notification: Notification) {
+        let closingWindow = notification.object as? NSWindow
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let stillOpen = self.trackedWindows.allObjects.contains { w in
+                w !== closingWindow && (w.isVisible || w.isMiniaturized)
+            }
+            if !stillOpen && NSApp.activationPolicy() != .accessory {
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appState: AppState!
     private var notchController: NotchWindowController!
@@ -42,11 +103,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ShortcutService.shared.stop()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if DockActivationManager.shared.bringOpenWindowsToFront() {
+            return true
+        }
+        return false
+    }
+
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Quit NotchPulse", action: #selector(quitApp), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
@@ -65,7 +135,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
         NSApplication.shared.mainMenu = mainMenu
+        NSApplication.shared.windowsMenu = windowMenu
     }
 
     private func setupMenuBar() {
