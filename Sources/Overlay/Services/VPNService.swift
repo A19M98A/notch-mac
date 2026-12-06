@@ -433,13 +433,38 @@ esac
     }
 
     func importFromClipboard() {
-        guard let text = NSPasteboard.general.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let raw = NSPasteboard.general.string(forType: .string) else {
             setFeedback("Clipboard is empty", isError: true)
             return
         }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            setFeedback("Clipboard is empty", isError: true)
+            return
+        }
+
+        // Detect subscription URL(s) in clipboard (e.g. https://domain:2096/path/token)
+        let lines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        if lines.count == 1, Self.looksLikeSubscriptionURL(lines[0]) {
+            let subURL = lines[0]
+            if let existing = store.subscriptions.first(where: { $0.url == subURL }) {
+                setFeedback("Subscription already exists — updating \(existing.name)…")
+                updateSubscription(existing)
+                return
+            }
+            setFeedback("Importing subscription from clipboard…")
+            addSubscription(name: "", url: subURL) { [weak self] ok, msg in
+                self?.setFeedback(msg, isError: !ok)
+            }
+            return
+        }
+
         let parsed = VPNURIParser.parseMany(text, groupID: "local")
         guard !parsed.isEmpty else {
-            setFeedback("No supported VPN URI found in clipboard", isError: true)
+            setFeedback("No supported VPN URI or subscription URL found in clipboard", isError: true)
             return
         }
         store.servers.append(contentsOf: parsed)
@@ -448,6 +473,22 @@ esac
         }
         saveStore()
         setFeedback("Imported \(parsed.count) config\(parsed.count == 1 ? "" : "s") from clipboard")
+    }
+
+    private static func looksLikeSubscriptionURL(_ s: String) -> Bool {
+        let lower = s.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://"),
+              let comps = URLComponents(string: s),
+              let host = comps.host, !host.isEmpty else {
+            return false
+        }
+        // If it has username/password and no path, treat as an HTTP proxy rather than a subscription
+        let path = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let hasQuery = !(comps.query ?? "").isEmpty
+        if !path.isEmpty || hasQuery {
+            return true
+        }
+        return lower.hasPrefix("https://") && (comps.user == nil || comps.user?.isEmpty == true)
     }
 
     func addSubscription(name: String, url: String, completion: @escaping (Bool, String) -> Void) {
@@ -463,13 +504,16 @@ esac
             url: trimmedURL
         )
 
-        fetchSubscriptionServers(url: parsedURL, groupID: sub.id) { [weak self] servers, error in
+        fetchSubscriptionServers(url: parsedURL, groupID: sub.id) { [weak self] servers, profileTitle, error in
             guard let self else { return }
             if let error {
                 completion(false, error)
                 return
             }
             var savedSub = sub
+            if trimmedName.isEmpty, let title = profileTitle, !title.isEmpty {
+                savedSub.name = title
+            }
             savedSub.lastUpdated = Date()
             self.store.subscriptions.append(savedSub)
             self.store.servers.append(contentsOf: servers)
@@ -484,7 +528,7 @@ esac
     func updateSubscription(_ sub: VPNSubscription) {
         guard let url = URL(string: sub.url) else { return }
         setFeedback("Updating \(sub.name)…")
-        fetchSubscriptionServers(url: url, groupID: sub.id) { [weak self] servers, error in
+        fetchSubscriptionServers(url: url, groupID: sub.id) { [weak self] servers, _, error in
             guard let self else { return }
             if let error {
                 self.setFeedback(error, isError: true)
@@ -1410,24 +1454,40 @@ esac
 
     // MARK: - Helpers
 
-    private func fetchSubscriptionServers(url: URL, groupID: String, completion: @escaping ([VPNServerConfig], String?) -> Void) {
+    private func fetchSubscriptionServers(url: URL, groupID: String, completion: @escaping ([VPNServerConfig], String?, String?) -> Void) {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue("v2rayN/6.0", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { data, _, error in
+        URLSession.shared.dataTask(with: req) { data, response, error in
             DispatchQueue.main.async {
                 if let error {
-                    completion([], error.localizedDescription)
+                    completion([], nil, error.localizedDescription)
                     return
                 }
                 guard let data, let body = String(data: data, encoding: .utf8) else {
-                    completion([], "Empty subscription response")
+                    completion([], nil, "Empty subscription response")
                     return
+                }
+                var profileTitle: String? = nil
+                if let http = response as? HTTPURLResponse {
+                    for (k, v) in http.allHeaderFields {
+                        let key = String(describing: k).lowercased()
+                        if key == "profile-title" {
+                            let val = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if val.lowercased().hasPrefix("base64:"),
+                               let rawB64 = Data(base64Encoded: String(val.dropFirst(7))),
+                               let decoded = String(data: rawB64, encoding: .utf8) {
+                                profileTitle = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                            } else if !val.isEmpty {
+                                profileTitle = val
+                            }
+                        }
+                    }
                 }
                 let servers = VPNURIParser.parseMany(body, groupID: groupID)
                 if servers.isEmpty {
-                    completion([], "No valid servers found in subscription")
+                    completion([], profileTitle, "No valid servers found in subscription")
                 } else {
-                    completion(servers, nil)
+                    completion(servers, profileTitle, nil)
                 }
             }
         }.resume()

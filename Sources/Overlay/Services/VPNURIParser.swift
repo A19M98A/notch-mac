@@ -46,6 +46,15 @@ enum VPNURIParser {
         case "socks", "socks5":
             return parseStandardURI(s, proto: .socks)
         case "http", "https":
+            // Only treat http(s):// as an HTTP proxy if it has no path/query (e.g. http://user:pass@host:8080).
+            // URLs with a path or query (e.g. https://host:2096/token/sub) are subscription links, not HTTP proxies.
+            if let comps = URLComponents(string: s) {
+                let path = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let hasQuery = !(comps.query ?? "").isEmpty
+                if !path.isEmpty || hasQuery {
+                    return nil
+                }
+            }
             return parseStandardURI(s, proto: .http)
         default:
             return nil
