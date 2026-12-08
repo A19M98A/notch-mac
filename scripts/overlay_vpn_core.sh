@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# overlay-vpn-core v3
 # Standalone root-owned VPN core helper for Overlay (zero ocpanel/Python dependency).
 # Installed to /usr/local/libexec/overlay-vpn-core.sh (root:wheel, 0755).
 set -euo pipefail
@@ -55,10 +56,14 @@ case "$CMD" in
         fi
         if [ -n "$PASSWORD" ]; then
             ARGS+=("--passwd-on-stdin")
-            printf '%s\n' "$PASSWORD" | "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1 < /dev/null
+            trap '' HUP
+            printf '%s\n' "$PASSWORD" | "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1
         else
+            trap '' HUP
             "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1 < /dev/null
         fi
+        dscacheutil -flushcache 2>/dev/null || true
+        killall -HUP mDNSResponder 2>/dev/null || true
         ;;
     stop-pid)
         PID="$1"

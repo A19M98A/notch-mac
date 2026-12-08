@@ -108,7 +108,7 @@ final class VPNService: ObservableObject {
               let content = try? String(contentsOfFile: helperPath, encoding: .utf8) else {
             return false
         }
-        return content.contains("reset-network") && !content.contains("nohup ")
+        return content.contains("# overlay-vpn-core v3")
     }
 
     func installPasswordlessHelper(completion: @escaping (Bool, String) -> Void) {
@@ -170,6 +170,7 @@ final class VPNService: ObservableObject {
 
     private static let embeddedVPNCoreScript = #"""
 #!/usr/bin/env bash
+# overlay-vpn-core v3
 set -euo pipefail
 CMD="${1:-}"
 shift || true
@@ -205,10 +206,14 @@ case "$CMD" in
         fi
         if [ -n "$PASSWORD" ]; then
             ARGS+=("--passwd-on-stdin")
-            printf '%s\n' "$PASSWORD" | "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1 < /dev/null
+            trap '' HUP
+            printf '%s\n' "$PASSWORD" | "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1
         else
+            trap '' HUP
             "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1 < /dev/null
         fi
+        dscacheutil -flushcache 2>/dev/null || true
+        killall -HUP mDNSResponder 2>/dev/null || true
         ;;
     stop-pid)
         PID="$1"; PID_FILE="${2:-}"
@@ -1282,9 +1287,16 @@ esac
             }
             ensureConfigDir()
             saveActiveSession(server: server, providerKind: "openconnect")
+            let ocEndpoint: String = {
+                let addr = server.address.trimmingCharacters(in: .whitespacesAndNewlines)
+                if addr.contains("://") || addr.contains(":") || server.port <= 0 || server.port == 443 {
+                    return addr
+                }
+                return "\(addr):\(server.port)"
+            }()
             runPrivilegedCoreAction(
                 command: "start-openconnect",
-                args: [ocBin, openConnectPIDFile, server.address, server.username, server.secret, server.extraArgs, "\(configDir)/openconnect.log"],
+                args: [ocBin, openConnectPIDFile, ocEndpoint, server.username, server.secret, server.extraArgs, "\(configDir)/openconnect.log"],
                 successMessage: "Connected to \(server.displayName)"
             )
 
@@ -1458,7 +1470,8 @@ esac
             let userArg = usr.isEmpty ? "" : "--user \(q(usr))"
             let pwPipe = pw.isEmpty ? "" : "printf '%s\\n' \(q(pw)) | "
             let pwFlag = pw.isEmpty ? "" : "--passwd-on-stdin"
-            return "if [ -f \(q(pidF)) ]; then kill -INT $(cat \(q(pidF))) 2>/dev/null || kill -TERM $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; \(pwPipe)\(q(bin)) --background --non-inter --pid-file=\(q(pidF)) \(userArg) \(pwFlag) \(extra) \(q(srv)) >> \(q(logF)) 2>&1 < /dev/null"
+            let stdinRedir = pw.isEmpty ? " < /dev/null" : ""
+            return "if [ -f \(q(pidF)) ]; then kill -INT $(cat \(q(pidF))) 2>/dev/null || kill -TERM $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; trap '' HUP; \(pwPipe)\(q(bin)) --background --non-inter --pid-file=\(q(pidF)) \(userArg) \(pwFlag) \(extra) \(q(srv)) >> \(q(logF)) 2>&1\(stdinRedir); dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
         case "stop-pid":
             let pid = args[0], pidF = args[1]
             return "kill -INT \(q(pid)) 2>/dev/null || kill -TERM \(q(pid)) 2>/dev/null || true; rm -f \(q(pidF))"
