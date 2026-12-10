@@ -378,11 +378,6 @@ esac
                 status.activeServerID = ne.id
                 status.providerLabel = ne.displayName
                 status.iface = tunnelIface
-            } else if !tunnelIface.isEmpty {
-                status.connected = true
-                status.providerKind = "tunnel"
-                status.providerLabel = "VPN Tunnel (\(tunnelIface))"
-                status.iface = tunnelIface
             } else if savedSession != nil {
                 self.clearActiveSession()
             }
@@ -1597,6 +1592,7 @@ esac
     }
 
     /// Zero-subprocess check for an active IPv4 `utun*` interface via Darwin `getifaddrs`.
+    /// Prefers sing-box's `172.19.0.1` TUN interface when multiple unrelated `utun*` interfaces exist on macOS.
     private static func detectActiveIPv4TunnelInterface() -> String {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
@@ -1604,6 +1600,7 @@ esac
         }
         defer { freeifaddrs(firstAddr) }
 
+        var fallbackUtun = ""
         var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let addr = cursor {
             let flags = Int32(addr.pointee.ifa_flags)
@@ -1615,12 +1612,24 @@ esac
                Int32(sa.pointee.sa_family) == AF_INET {
                 let name = String(cString: namePtr)
                 if name.hasPrefix("utun") {
-                    return name
+                    var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: hostBuffer)
+                        if ip == "172.19.0.1" {
+                            return name
+                        }
+                        // Ignore link-local 169.254.x.x utun interfaces created by macOS / Continuity
+                        if !ip.hasPrefix("169.254.") && fallbackUtun.isEmpty {
+                            fallbackUtun = name
+                        }
+                    } else if fallbackUtun.isEmpty {
+                        fallbackUtun = name
+                    }
                 }
             }
             cursor = addr.pointee.ifa_next
         }
-        return ""
+        return fallbackUtun
     }
 
     private func readKeychainPassword(service: String, account: String) -> String? {
