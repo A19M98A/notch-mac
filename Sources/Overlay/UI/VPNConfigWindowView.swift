@@ -261,13 +261,18 @@ struct VPNConfigWindowView: View {
                             .font(.system(size: 11, weight: .bold))
                         Text("Add")
                             .font(.system(size: 11, weight: .bold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .opacity(0.75)
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .background(Capsule().fill(Color.white.opacity(0.14)))
+                    .contentShape(Capsule())
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
             }
             .padding(.horizontal, 18)
@@ -766,13 +771,18 @@ struct VPNConfigWindowView: View {
                             .font(.system(size: 10, weight: .bold))
                         Text("Presets")
                             .font(.system(size: 10.5, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .opacity(0.7)
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5.5)
                     .background(Capsule().fill(Color.white.opacity(0.09)))
                     .foregroundStyle(.white.opacity(0.85))
+                    .contentShape(Capsule())
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
 
                 // Live Apply / Refresh Button
@@ -799,6 +809,7 @@ struct VPNConfigWindowView: View {
                         Capsule().stroke(needsApply ? Color.orange.opacity(0.65) : Color.clear, lineWidth: 1)
                     )
                     .foregroundStyle(needsApply ? .orange : .green)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(vpnService.isRefreshingBypass)
@@ -839,10 +850,12 @@ struct VPNConfigWindowView: View {
                     Image(systemName: "ellipsis.circle")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Circle())
                 }
                 .menuStyle(.borderlessButton)
-                .frame(width: 22)
+                .menuIndicator(.hidden)
+                .fixedSize()
             }
             .padding(.horizontal, 18)
 
@@ -863,12 +876,14 @@ struct VPNConfigWindowView: View {
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 7, weight: .bold))
                         }
-                        .padding(.horizontal, 7)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(Capsule().fill(effectiveNewRuleType.accentColor.opacity(0.22)))
                         .foregroundStyle(effectiveNewRuleType.accentColor)
+                        .contentShape(Capsule())
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                     .help(newRuleTypeOverride == nil ? "Auto-detected rule type (click to override)" : "Manual rule type override")
 
@@ -898,6 +913,7 @@ struct VPNConfigWindowView: View {
                             .frame(width: 24, height: 24)
                             .background(Circle().fill(Color.cyan.opacity(newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty ? 0.12 : 0.30)))
                             .foregroundStyle(.cyan)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -993,6 +1009,9 @@ struct VPNConfigWindowView: View {
                                 .font(.system(size: 10.5))
                             Text(selectedRuleKindFilter.rawValue)
                                 .font(.system(size: 10.5, weight: .semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 7.5, weight: .bold))
+                                .opacity(0.7)
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
@@ -1001,8 +1020,10 @@ struct VPNConfigWindowView: View {
                                 .fill(selectedRuleKindFilter == .all ? Color.white.opacity(0.06) : Color.cyan.opacity(0.20))
                         )
                         .foregroundStyle(selectedRuleKindFilter == .all ? .white.opacity(0.75) : .cyan)
+                        .contentShape(RoundedRectangle(cornerRadius: 8))
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                 }
 
@@ -1028,6 +1049,7 @@ struct VPNConfigWindowView: View {
                                     .padding(.vertical, 4)
                                     .background(Capsule().fill(selected ? Color.cyan.opacity(0.22) : Color.white.opacity(0.06)))
                                     .foregroundStyle(selected ? .cyan : .white.opacity(0.75))
+                                    .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -1170,6 +1192,7 @@ struct VPNConfigWindowView: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(Capsule().fill(Color.white.opacity(0.06)))
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -1243,7 +1266,8 @@ struct VPNConfigWindowView: View {
                 Image(systemName: "tag")
                     .font(.system(size: 9.5))
                     .foregroundStyle(rule.tag.isEmpty ? .white.opacity(0.32) : .purple.opacity(0.85))
-                    .frame(width: 20, height: 20)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Edit tag (\(rule.resolvedCategory))")
@@ -1262,7 +1286,8 @@ struct VPNConfigWindowView: View {
                 Image(systemName: "trash")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.red.opacity(0.65))
-                    .frame(width: 20, height: 20)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Delete rule")

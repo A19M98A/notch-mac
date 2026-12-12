@@ -773,6 +773,7 @@ esac
                     self.setFeedback("Refreshed \(totalIPs) IPs (\(domainRules.count) domains) & reloaded bypass")
                 } else {
                     self.isRefreshingBypass = false
+                    self.hasPendingRuleChanges = false
                     self.setFeedback("Refreshed \(totalIPs) IPs across \(domainRules.count) domain(s)")
                 }
             }

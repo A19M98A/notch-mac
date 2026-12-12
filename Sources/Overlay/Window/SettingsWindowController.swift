@@ -33,7 +33,7 @@ final class SettingsWindowController: NSWindowController {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        window.isMovableByWindowBackground = true
+        window.isMovableByWindowBackground = false
         window.center()
         window.isReleasedWhenClosed = false
 
