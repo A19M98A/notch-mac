@@ -61,6 +61,8 @@ final class VPNService: ObservableObject {
     var singBoxConfigURL: URL { URL(fileURLWithPath: "\(configDir)/sing-box.json") }
     var singBoxPIDFile: String { "\(configDir)/sing-box.pid" }
     var openConnectPIDFile: String { "\(configDir)/openconnect.pid" }
+    var ocRoutesFile: String { "\(configDir)/oc_routes.txt" }
+    var ocAppliedRoutesFile: String { "\(configDir)/oc_applied_routes.txt" }
 
     var allServers: [VPNServerConfig] {
         store.servers + systemVPNs
@@ -108,7 +110,7 @@ final class VPNService: ObservableObject {
               let content = try? String(contentsOfFile: helperPath, encoding: .utf8) else {
             return false
         }
-        return content.contains("# overlay-vpn-core v3")
+        return content.contains("# overlay-vpn-core v4")
     }
 
     func installPasswordlessHelper(completion: @escaping (Bool, String) -> Void) {
@@ -170,7 +172,7 @@ final class VPNService: ObservableObject {
 
     private static let embeddedVPNCoreScript = #"""
 #!/usr/bin/env bash
-# overlay-vpn-core v3
+# overlay-vpn-core v4
 set -euo pipefail
 CMD="${1:-}"
 shift || true
@@ -215,20 +217,54 @@ case "$CMD" in
         dscacheutil -flushcache 2>/dev/null || true
         killall -HUP mDNSResponder 2>/dev/null || true
         ;;
+    apply-oc-routes)
+        ROUTES_FILE="$1"; APPLIED_FILE="$2"
+        GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+        [ -n "$GW" ] || { echo "Could not detect physical LAN gateway" >&2; exit 1; }
+        if [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
+        : > "$APPLIED_FILE"
+        if [ -f "$ROUTES_FILE" ]; then
+            while IFS= read -r cidr; do
+                [ -z "$cidr" ] && continue
+                route -n delete -net "$cidr" >/dev/null 2>&1 || true
+                if route -n add -net "$cidr" "$GW" >/dev/null 2>&1; then echo "$cidr" >> "$APPLIED_FILE"; fi
+            done < "$ROUTES_FILE"
+        fi
+        dscacheutil -flushcache 2>/dev/null || true
+        killall -HUP mDNSResponder 2>/dev/null || true
+        ;;
+    clear-oc-routes)
+        APPLIED_FILE="${1:-}"
+        if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
+        ;;
     stop-pid)
-        PID="$1"; PID_FILE="${2:-}"
+        PID="$1"; PID_FILE="${2:-}"; APPLIED_FILE="${3:-}"
         kill -INT "$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null || true
         [ -n "$PID_FILE" ] && rm -f "$PID_FILE"
+        if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
         ;;
     stop-all)
-        SB_PID="${1:-}"; OC_PID="${2:-}"
+        SB_PID="${1:-}"; OC_PID="${2:-}"; APPLIED_FILE="${3:-}"
         pkill -TERM -f "sing-box run" 2>/dev/null || true
         pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
         [ -n "$SB_PID" ] && rm -f "$SB_PID"
         [ -n "$OC_PID" ] && rm -f "$OC_PID"
+        if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
         ;;
     reset-network)
-        SB_PID="${1:-}"; OC_PID="${2:-}"
+        SB_PID="${1:-}"; OC_PID="${2:-}"; APPLIED_FILE="${3:-}"
         pkill -TERM -f "sing-box run" 2>/dev/null || true
         pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
         sleep 0.3
@@ -236,6 +272,10 @@ case "$CMD" in
         pkill -KILL openconnect 2>/dev/null || true
         [ -n "$SB_PID" ] && rm -f "$SB_PID"
         [ -n "$OC_PID" ] && rm -f "$OC_PID"
+        if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
         route -n delete 0.0.0.0/1 2>/dev/null || true
         route -n delete 128.0.0.0/1 2>/dev/null || true
         route -n delete 172.19.0.0/30 2>/dev/null || true
@@ -771,10 +811,81 @@ esac
                     self.hasPendingRuleChanges = false
                     self.connectServer(srv)
                     self.setFeedback("Refreshed \(totalIPs) IPs (\(domainRules.count) domains) & reloaded bypass")
+                } else if self.liveStatus.connected,
+                          self.liveStatus.providerKind == "openconnect" {
+                    self.applyOpenConnectSplitRoutes {
+                        self.isRefreshingBypass = false
+                        self.hasPendingRuleChanges = false
+                    }
                 } else {
                     self.isRefreshingBypass = false
                     self.hasPendingRuleChanges = false
                     self.setFeedback("Refreshed \(totalIPs) IPs across \(domainRules.count) domain(s)")
+                }
+            }
+        }
+    }
+
+    /// Resolves enabled bypass rules (IP/CIDR, service ranges like service:google, and domain IPv4s)
+    /// and installs macOS kernel routes via the physical LAN gateway so OpenConnect honors split-tunnel rules.
+    func applyOpenConnectSplitRoutes(onComplete: (() -> Void)? = nil) {
+        guard store.mode == .vpnDefault else {
+            runPrivilegedCoreAction(
+                command: "clear-oc-routes",
+                args: [ocAppliedRoutesFile],
+                successMessage: "Cleared OpenConnect bypass routes (Direct Default mode)"
+            ) {
+                onComplete?()
+            }
+            return
+        }
+
+        let enabledRules = store.bypassRules.filter(\.enabled)
+        let cachedResolved = resolvedIPsByRuleID
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            var cidrs = Set<String>()
+            var resolvedDomainCount = 0
+
+            for rule in enabledRules {
+                let t = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { continue }
+                if rule.type == .service || t.lowercased().hasPrefix("service:") {
+                    let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
+                    for r in VPNRuleServices.cachedRanges(for: key) {
+                        cidrs.insert(r)
+                    }
+                } else if rule.type == .ipCidr {
+                    cidrs.insert(t.contains("/") ? t : "\(t)/32")
+                } else if rule.type == .domain {
+                    var ips = cachedResolved[rule.id] ?? []
+                    if ips.isEmpty {
+                        ips = Self.resolveIPv4Addresses(for: t)
+                    }
+                    if !ips.isEmpty {
+                        resolvedDomainCount += 1
+                        for ip in ips {
+                            // Never bypass Iran ISP DNS poison IPs
+                            if ip == "10.10.34.34" || ip == "10.10.34.35" || ip == "10.10.34.36" { continue }
+                            cidrs.insert("\(ip)/32")
+                        }
+                    }
+                }
+            }
+
+            let sorted = cidrs.sorted()
+            self.ensureConfigDir()
+            let content = sorted.joined(separator: "\n") + (sorted.isEmpty ? "" : "\n")
+            try? content.write(toFile: self.ocRoutesFile, atomically: true, encoding: .utf8)
+
+            DispatchQueue.main.async {
+                self.runPrivilegedCoreAction(
+                    command: "apply-oc-routes",
+                    args: [self.ocRoutesFile, self.ocAppliedRoutesFile],
+                    successMessage: "Applied \(sorted.count) OpenConnect bypass routes (\(resolvedDomainCount) domains)"
+                ) {
+                    onComplete?()
                 }
             }
         }
@@ -1294,7 +1405,14 @@ esac
                 command: "start-openconnect",
                 args: [ocBin, openConnectPIDFile, ocEndpoint, server.username, server.secret, server.extraArgs, "\(configDir)/openconnect.log"],
                 successMessage: "Connected to \(server.displayName)"
-            )
+            ) {
+                if self.store.mode == .vpnDefault, !self.store.bypassRules.filter(\.enabled).isEmpty {
+                    // Apply split-tunnel bypass routes once OpenConnect brings up utun
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self = self] in
+                        self?.applyOpenConnectSplitRoutes()
+                    }
+                }
+            }
 
         default:
             guard let sbBin = singBoxBinaryPath else {
@@ -1356,14 +1474,14 @@ esac
             let pidFile = status.providerKind == "openconnect" ? openConnectPIDFile : singBoxPIDFile
             runPrivilegedCoreAction(
                 command: "stop-pid",
-                args: ["\(pid)", pidFile],
+                args: ["\(pid)", pidFile, ocAppliedRoutesFile],
                 successMessage: "Disconnected"
             )
         } else {
             // Fallback: stop any running sing-box / openconnect even if PID wasn't recorded
             runPrivilegedCoreAction(
                 command: "stop-all",
-                args: [singBoxPIDFile, openConnectPIDFile],
+                args: [singBoxPIDFile, openConnectPIDFile, ocAppliedRoutesFile],
                 successMessage: "Disconnected"
             )
         }
@@ -1390,7 +1508,7 @@ esac
             DispatchQueue.main.async {
                 self.runPrivilegedCoreAction(
                     command: "reset-network",
-                    args: [self.singBoxPIDFile, self.openConnectPIDFile],
+                    args: [self.singBoxPIDFile, self.openConnectPIDFile, self.ocAppliedRoutesFile],
                     successMessage: "VPN killed & macOS network config reset to clean defaults"
                 ) {
                     self.isResettingNetwork = false
@@ -1468,15 +1586,27 @@ esac
             let pwFlag = pw.isEmpty ? "" : "--passwd-on-stdin"
             let stdinRedir = pw.isEmpty ? " < /dev/null" : ""
             return "if [ -f \(q(pidF)) ]; then kill -INT $(cat \(q(pidF))) 2>/dev/null || kill -TERM $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; trap '' HUP; \(pwPipe)\(q(bin)) --background --non-inter --pid-file=\(q(pidF)) \(userArg) \(pwFlag) \(extra) \(q(srv)) >> \(q(logF)) 2>&1\(stdinRedir); dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
+        case "apply-oc-routes":
+            let routesF = args[0], appliedF = args[1]
+            return "GW=$(netstat -rn -f inet 2>/dev/null | awk '$1 == \"default\" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/ { print $2; exit }'); [ -n \"$GW\" ] || exit 1; if [ -f \(q(appliedF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \(q(appliedF)); rm -f \(q(appliedF)); fi; : > \(q(appliedF)); if [ -f \(q(routesF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] || continue; route -n delete -net \"$c\" >/dev/null 2>&1 || true; if route -n add -net \"$c\" \"$GW\" >/dev/null 2>&1; then echo \"$c\" >> \(q(appliedF)); fi; done < \(q(routesF)); fi; dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
+        case "clear-oc-routes":
+            let appliedF = args[0]
+            return "if [ -f \(q(appliedF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \(q(appliedF)); rm -f \(q(appliedF)); fi"
         case "stop-pid":
             let pid = args[0], pidF = args[1]
-            return "kill -INT \(q(pid)) 2>/dev/null || kill -TERM \(q(pid)) 2>/dev/null || true; rm -f \(q(pidF))"
+            let appliedF = args.count > 2 ? args[2] : ""
+            let clearCmd = appliedF.isEmpty ? "" : "; if [ -f \(q(appliedF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \(q(appliedF)); rm -f \(q(appliedF)); fi"
+            return "kill -INT \(q(pid)) 2>/dev/null || kill -TERM \(q(pid)) 2>/dev/null || true; rm -f \(q(pidF))\(clearCmd)"
         case "stop-all":
             let sbPid = args[0], ocPid = args[1]
-            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid))"
+            let appliedF = args.count > 2 ? args[2] : ""
+            let clearCmd = appliedF.isEmpty ? "" : "; if [ -f \(q(appliedF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \(q(appliedF)); rm -f \(q(appliedF)); fi"
+            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid))\(clearCmd)"
         case "reset-network":
             let sbPid = args[0], ocPid = args[1]
-            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; sleep 0.3; pkill -KILL -f 'sing-box run' 2>/dev/null || true; pkill -KILL openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid)); route -n delete 0.0.0.0/1 2>/dev/null || true; route -n delete 128.0.0.0/1 2>/dev/null || true; route -n delete 172.19.0.0/30 2>/dev/null || true; route -n delete -inet6 ::/1 2>/dev/null || true; route -n delete -inet6 8000::/1 2>/dev/null || true; networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\\*' | while IFS= read -r svc; do [ -n \"$svc\" ] || continue; networksetup -setdnsservers \"$svc\" Empty 2>/dev/null || true; networksetup -setsearchdomains \"$svc\" Empty 2>/dev/null || true; networksetup -setwebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsecurewebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsocksfirewallproxystate \"$svc\" off 2>/dev/null || true; networksetup -setautoproxystate \"$svc\" off 2>/dev/null || true; done; dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
+            let appliedF = args.count > 2 ? args[2] : ""
+            let clearCmd = appliedF.isEmpty ? "" : "if [ -f \(q(appliedF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \(q(appliedF)); rm -f \(q(appliedF)); fi; "
+            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; sleep 0.3; pkill -KILL -f 'sing-box run' 2>/dev/null || true; pkill -KILL openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid)); \(clearCmd)route -n delete 0.0.0.0/1 2>/dev/null || true; route -n delete 128.0.0.0/1 2>/dev/null || true; route -n delete 172.19.0.0/30 2>/dev/null || true; route -n delete -inet6 ::/1 2>/dev/null || true; route -n delete -inet6 8000::/1 2>/dev/null || true; networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\\*' | while IFS= read -r svc; do [ -n \"$svc\" ] || continue; networksetup -setdnsservers \"$svc\" Empty 2>/dev/null || true; networksetup -setsearchdomains \"$svc\" Empty 2>/dev/null || true; networksetup -setwebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsecurewebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsocksfirewallproxystate \"$svc\" off 2>/dev/null || true; networksetup -setautoproxystate \"$svc\" off 2>/dev/null || true; done; dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
         default:
             return "true"
         }

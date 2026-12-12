@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# overlay-vpn-core v3
+# overlay-vpn-core v4
 # Standalone root-owned VPN core helper for Overlay (zero ocpanel/Python dependency).
 # Installed to /usr/local/libexec/overlay-vpn-core.sh (root:wheel, 0755).
 set -euo pipefail
@@ -65,25 +65,83 @@ case "$CMD" in
         dscacheutil -flushcache 2>/dev/null || true
         killall -HUP mDNSResponder 2>/dev/null || true
         ;;
+    apply-oc-routes)
+        ROUTES_FILE="$1"
+        APPLIED_FILE="$2"
+        # Detect physical (non-utun) IPv4 gateway even while OpenConnect utun is active
+        GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+        if [ -z "$GW" ]; then
+            echo "Could not detect physical LAN gateway for OpenConnect split-tunnel" >&2
+            exit 1
+        fi
+        # Clean previously applied routes first
+        if [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do
+                [ -z "$old_cidr" ] && continue
+                route -n delete -net "$old_cidr" >/dev/null 2>&1 || true
+            done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
+        # Apply fresh bypass routes pointing directly to the physical LAN gateway
+        : > "$APPLIED_FILE"
+        if [ -f "$ROUTES_FILE" ]; then
+            while IFS= read -r cidr; do
+                [ -z "$cidr" ] && continue
+                route -n delete -net "$cidr" >/dev/null 2>&1 || true
+                if route -n add -net "$cidr" "$GW" >/dev/null 2>&1; then
+                    echo "$cidr" >> "$APPLIED_FILE"
+                fi
+            done < "$ROUTES_FILE"
+        fi
+        dscacheutil -flushcache 2>/dev/null || true
+        killall -HUP mDNSResponder 2>/dev/null || true
+        ;;
+    clear-oc-routes)
+        APPLIED_FILE="${1:-}"
+        if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do
+                [ -z "$old_cidr" ] && continue
+                route -n delete -net "$old_cidr" >/dev/null 2>&1 || true
+            done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
+        ;;
     stop-pid)
         PID="$1"
         PID_FILE="${2:-}"
+        APPLIED_FILE="${3:-}"
         kill -INT "$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null || true
         if [ -n "$PID_FILE" ]; then
             rm -f "$PID_FILE"
+        fi
+        if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do
+                [ -z "$old_cidr" ] && continue
+                route -n delete -net "$old_cidr" >/dev/null 2>&1 || true
+            done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
         fi
         ;;
     stop-all)
         SB_PID="${1:-}"
         OC_PID="${2:-}"
+        APPLIED_FILE="${3:-}"
         pkill -TERM -f "sing-box run" 2>/dev/null || true
         pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
         [ -n "$SB_PID" ] && rm -f "$SB_PID"
         [ -n "$OC_PID" ] && rm -f "$OC_PID"
+        if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do
+                [ -z "$old_cidr" ] && continue
+                route -n delete -net "$old_cidr" >/dev/null 2>&1 || true
+            done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
         ;;
     reset-network)
         SB_PID="${1:-}"
         OC_PID="${2:-}"
+        APPLIED_FILE="${3:-}"
         # 1. Force-kill all VPN processes and remove PID files
         pkill -TERM -f "sing-box run" 2>/dev/null || true
         pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
@@ -92,6 +150,13 @@ case "$CMD" in
         pkill -KILL openconnect 2>/dev/null || true
         [ -n "$SB_PID" ] && rm -f "$SB_PID"
         [ -n "$OC_PID" ] && rm -f "$OC_PID"
+        if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
+            while IFS= read -r old_cidr; do
+                [ -z "$old_cidr" ] && continue
+                route -n delete -net "$old_cidr" >/dev/null 2>&1 || true
+            done < "$APPLIED_FILE"
+            rm -f "$APPLIED_FILE"
+        fi
 
         # 2. Remove any leftover split/tunnel default routes
         route -n delete 0.0.0.0/1 2>/dev/null || true
