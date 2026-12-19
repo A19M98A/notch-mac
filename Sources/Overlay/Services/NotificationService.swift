@@ -60,21 +60,41 @@ final class NotificationService: ObservableObject {
     let bannerSilencer = SystemBannerSilencer()
     var onOpenInternalAlert: ((CapturedNotification) -> Void)?
 
+    private struct FileFingerprint: Equatable {
+        var inode: ino_t = 0
+        var size: off_t = 0
+        var mtimeSec: Int = 0
+        var mtimeNsec: Int = 0
+    }
+
     private var heartbeatTimer: Timer?
     private var dismissWorkItem: DispatchWorkItem?
-    private let scanQueue = DispatchQueue(label: "com.amin.notchpulse.notifscan", qos: .userInteractive)
+    // Separate queues so slow cross-process NotificationCenter AX calls NEVER delay local SQLite WAL reads.
+    private let dbQueue = DispatchQueue(label: "com.amin.notchpulse.notifdb", qos: .userInteractive)
+    private let axQueue = DispatchQueue(label: "com.amin.notchpulse.notifax", qos: .userInteractive)
+    private let stateLock = NSLock()
     private var recentDedupeRecords: [(key: String, appKey: String, normText: String, date: Date, id: UUID)] = []
     private var liveBannerElements: [UUID: AXUIElement] = [:]
+    private var dbReadableFlag: Bool = false
+
+    // Persistent SQLite state (accessed strictly on dbQueue)
+    private var dbHandle: OpaquePointer?
+    private var dbHandlePath: String?
+    private var dbHandleInode: ino_t = 0
     private var lastDBRecID: Int64 = -1
-    private var lastWALMtime: timespec = timespec(tv_sec: 0, tv_nsec: 0)
-    private let maxHistory = 60
-    private let maxQueueSize = 5
+    private var seenRecordDeliveredDates: [Int64: Double] = [:]
+    private var lastDBFingerprint = FileFingerprint()
+    private var lastWALFingerprint = FileFingerprint()
+
+    private let maxHistory = 80
+    private let maxQueueSize = 12
 
     // Real-time AXObserver strictly for com.apple.notificationcenterui (NEVER UserNotificationCenter)
     private var ncAXObserver: AXObserver?
     private var observedNCPID: pid_t = 0
 
-    // Real-time kqueue file watchers for SQLite WAL & DB
+    // Real-time kqueue file watchers for SQLite WAL, DB, and parent db2/ directory
+    private var dirWatcher: DispatchSourceFileSystemObject?
     private var walWatcher: DispatchSourceFileSystemObject?
     private var dbWatcher: DispatchSourceFileSystemObject?
     private var watchedDBPath: String?
@@ -115,20 +135,22 @@ final class NotificationService: ObservableObject {
         installWorkspaceAndSystemObservers()
         installPowerMonitor()
 
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.heartbeatTick()
         }
-        heartbeatTimer?.tolerance = 0.6
+        heartbeatTimer?.tolerance = 0.2
     }
 
     private func handleNotificationDaemonsReloaded() {
         teardownNCAXObserver()
         ensureAXObserversAttached()
-        scanQueue.async { [weak self] in
+        dbQueue.async { [weak self] in
             guard let self else { return }
+            self.closeDBHandle()
             self.teardownDBWatchers()
             if let path = self.resolveNotificationDBPath() {
                 self.installDBFileWatchersIfNeeded(dbPath: path)
+                self.scanNotificationDatabaseSync(force: true)
             }
         }
     }
@@ -146,7 +168,10 @@ final class NotificationService: ObservableObject {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
         }
         teardownAXObservers()
-        teardownDBWatchers()
+        dbQueue.sync {
+            self.closeDBHandle()
+            self.teardownDBWatchers()
+        }
     }
 
     /// Restores macOS default system banners if NotchPulse is explicitly quit by the user so macOS isn't left silent while NotchPulse isn't running.
@@ -193,6 +218,8 @@ final class NotificationService: ObservableObject {
             suppressionStatus = .disabled
         } else if canReadNotificationDB && readNotificationDatabase && bannerSilencer.backedUpCount > 0 {
             suppressionStatus = .zeroFlashActive(silencedApps: bannerSilencer.backedUpCount)
+        } else if canReadNotificationDB && readNotificationDatabase, let err = bannerSilencer.lastWriteError, !err.isEmpty {
+            suppressionStatus = .writeFailed(err)
         } else if isAccessibilityTrusted {
             suppressionStatus = .axInterceptorOnly
         } else {
@@ -301,7 +328,18 @@ final class NotificationService: ObservableObject {
             )
         }
 
-        workspaceObservers = [launchObs, termObs, mountObs, unmountObs]
+        let wakeObs = wsNC.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.ensureAXObserversAttached()
+            self.dbQueue.async {
+                if let path = self.watchedDBPath ?? self.resolveNotificationDBPath() {
+                    self.installDBFileWatchersIfNeeded(dbPath: path)
+                    self.scanNotificationDatabaseSync(force: true)
+                }
+            }
+        }
+
+        workspaceObservers = [launchObs, termObs, mountObs, unmountObs, wakeObs]
 
         let thermalObs = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification,
@@ -487,7 +525,7 @@ final class NotificationService: ObservableObject {
 
     private func setupRealtimeWatchers() {
         ensureAXObserversAttached()
-        scanQueue.async { [weak self] in
+        dbQueue.async { [weak self] in
             guard let self else { return }
             if let path = self.resolveNotificationDBPath() {
                 self.installDBFileWatchersIfNeeded(dbPath: path)
@@ -526,20 +564,24 @@ final class NotificationService: ObservableObject {
             }
         }
 
-        scanQueue.async { [weak self] in
+        dbQueue.async { [weak self] in
             guard let self else { return }
             if shouldReadDB {
                 if let path = self.watchedDBPath ?? self.resolveNotificationDBPath() {
                     self.installDBFileWatchersIfNeeded(dbPath: path)
                     if self.walWatcher == nil && FileManager.default.fileExists(atPath: path + "-wal") {
-                        self.walWatcher = self.makeFileWatcher(path: path + "-wal")
+                        self.walWatcher = self.makeFileWatcher(path: path + "-wal", isDirectory: false)
                     }
                     if self.hasDBChangedOnDisk(dbPath: path) {
                         self.scanNotificationDatabaseSync(force: false)
                     }
                 }
             }
-            if ncPID > 0 {
+        }
+
+        if ncPID > 0 {
+            axQueue.async { [weak self] in
+                guard let self else { return }
                 self.scanNotificationCenterSync(pid: ncPID, autoDismiss: shouldAutoDismiss)
             }
         }
@@ -551,16 +593,25 @@ final class NotificationService: ObservableObject {
         guard ncPID > 0 else { return }
         let autoDismiss = autoDismissMacBanner
 
+        // Also kick dbQueue immediately because AX events fire at the exact millisecond a notification arrives
+        if readNotificationDatabase {
+            dbQueue.async { [weak self] in
+                guard let self, let path = self.watchedDBPath ?? self.resolveNotificationDBPath() else { return }
+                self.installDBFileWatchersIfNeeded(dbPath: path)
+                self.scanNotificationDatabaseSync(force: true)
+            }
+        }
+
         let runSweep = { [weak self] in
             guard let self else { return }
             self.scanNotificationCenterSync(pid: ncPID, autoDismiss: autoDismiss)
         }
 
-        scanQueue.async(execute: runSweep)
-        scanQueue.asyncAfter(deadline: .now() + 0.025, execute: runSweep)
-        scanQueue.asyncAfter(deadline: .now() + 0.085, execute: runSweep)
-        scanQueue.asyncAfter(deadline: .now() + 0.200, execute: runSweep)
-        scanQueue.asyncAfter(deadline: .now() + 0.400, execute: runSweep)
+        axQueue.async(execute: runSweep)
+        axQueue.asyncAfter(deadline: .now() + 0.015, execute: runSweep)
+        axQueue.asyncAfter(deadline: .now() + 0.050, execute: runSweep)
+        axQueue.asyncAfter(deadline: .now() + 0.140, execute: runSweep)
+        axQueue.asyncAfter(deadline: .now() + 0.300, execute: runSweep)
     }
 
     private func ensureAXObserversAttached() {
@@ -620,28 +671,44 @@ final class NotificationService: ObservableObject {
     }
 
     private func installDBFileWatchersIfNeeded(dbPath: String) {
-        guard watchedDBPath != dbPath else { return }
+        if watchedDBPath == dbPath && dirWatcher != nil && dbWatcher != nil {
+            if walWatcher == nil && FileManager.default.fileExists(atPath: dbPath + "-wal") {
+                walWatcher = makeFileWatcher(path: dbPath + "-wal", isDirectory: false)
+            }
+            return
+        }
         teardownDBWatchers()
         watchedDBPath = dbPath
 
-        let walPath = dbPath + "-wal"
-        walWatcher = makeFileWatcher(path: walPath)
-        dbWatcher = makeFileWatcher(path: dbPath)
+        let dirPath = (dbPath as NSString).deletingLastPathComponent
+        dirWatcher = makeFileWatcher(path: dirPath, isDirectory: true)
+        walWatcher = makeFileWatcher(path: dbPath + "-wal", isDirectory: false)
+        dbWatcher = makeFileWatcher(path: dbPath, isDirectory: false)
     }
 
-    private func makeFileWatcher(path: String) -> DispatchSourceFileSystemObject? {
+    private func makeFileWatcher(path: String, isDirectory: Bool) -> DispatchSourceFileSystemObject? {
         let fd = open(path, O_EVTONLY)
         guard fd >= 0 else { return nil }
+        let mask: DispatchSource.FileSystemEvent = isDirectory
+            ? [.write, .rename, .delete]
+            : [.write, .extend, .attrib, .rename, .delete]
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
-            eventMask: [.write, .extend, .attrib, .rename, .delete],
-            queue: scanQueue
+            eventMask: mask,
+            queue: dbQueue
         )
         source.setEventHandler { [weak self] in
             guard let self else { return }
             let flags = source.data
             if flags.contains(.delete) || flags.contains(.rename) {
+                self.closeDBHandle()
                 self.watchedDBPath = nil
+            }
+            if isDirectory {
+                // Newly created db-wal or replaced db file -> ensure watcher is attached immediately
+                if let currentPath = self.watchedDBPath ?? self.resolveNotificationDBPath() {
+                    self.installDBFileWatchersIfNeeded(dbPath: currentPath)
+                }
             }
             if self.readNotificationDatabase {
                 self.scanNotificationDatabaseSync(force: true)
@@ -655,6 +722,8 @@ final class NotificationService: ObservableObject {
     }
 
     private func teardownDBWatchers() {
+        dirWatcher?.cancel()
+        dirWatcher = nil
         walWatcher?.cancel()
         walWatcher = nil
         dbWatcher?.cancel()
@@ -662,21 +731,24 @@ final class NotificationService: ObservableObject {
         watchedDBPath = nil
     }
 
-    private func hasDBChangedOnDisk(dbPath: String) -> Bool {
+    private func fileFingerprint(for path: String) -> FileFingerprint {
         var st = stat()
-        let walPath = dbPath + "-wal"
-        if stat(walPath, &st) == 0 {
-            if st.st_mtimespec.tv_sec != lastWALMtime.tv_sec || st.st_mtimespec.tv_nsec != lastWALMtime.tv_nsec {
-                lastWALMtime = st.st_mtimespec
-                return true
-            }
-            return false
-        }
-        if stat(dbPath, &st) == 0 {
-            if st.st_mtimespec.tv_sec != lastWALMtime.tv_sec || st.st_mtimespec.tv_nsec != lastWALMtime.tv_nsec {
-                lastWALMtime = st.st_mtimespec
-                return true
-            }
+        guard stat(path, &st) == 0 else { return FileFingerprint() }
+        return FileFingerprint(
+            inode: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+    }
+
+    private func hasDBChangedOnDisk(dbPath: String) -> Bool {
+        let dbFP = fileFingerprint(for: dbPath)
+        let walFP = fileFingerprint(for: dbPath + "-wal")
+        if dbFP != lastDBFingerprint || walFP != lastWALFingerprint {
+            lastDBFingerprint = dbFP
+            lastWALFingerprint = walFP
+            return true
         }
         return false
     }
@@ -694,7 +766,9 @@ final class NotificationService: ObservableObject {
         bypassFilters: Bool = false
     ) {
         if let axBanner {
+            stateLock.lock()
             liveBannerElements[notif.id] = axBanner
+            stateLock.unlock()
         }
 
         DispatchQueue.main.async {
@@ -718,7 +792,7 @@ final class NotificationService: ObservableObject {
 
             // Record in history (or update existing recent row if same dedupeKey)
             if let existingIdx = self.recentNotifications.firstIndex(where: {
-                $0.dedupeKey == item.dedupeKey && Date().timeIntervalSince($0.date) < 12
+                $0.dedupeKey == item.dedupeKey && Date().timeIntervalSince($0.date) < 6
             }) {
                 var merged = self.recentNotifications[existingIdx]
                 if merged.avatarImage == nil { merged.avatarImage = item.avatarImage }
@@ -751,12 +825,12 @@ final class NotificationService: ObservableObject {
                 return
             }
 
-            // If another popup arrived < 1.1s ago and isn't compact, stack behind active popup briefly
+            // If another popup arrived < 0.45s ago and isn't compact, stack behind active popup briefly
             if let current = self.activePopup,
                !current.isCompactToast,
                !item.isCompactToast,
                !bypassFilters,
-               Date().timeIntervalSince(current.date) < 1.2,
+               Date().timeIntervalSince(current.date) < 0.45,
                self.popupQueue.count < self.maxQueueSize {
                 self.popupQueue.append(item)
                 return
@@ -827,8 +901,8 @@ final class NotificationService: ObservableObject {
 
     func dismissPopup(alsoDismissSystemBanner: Bool = false) {
         dismissWorkItem?.cancel()
-        if alsoDismissSystemBanner, let current = activePopup, let banner = liveBannerElements[current.id] {
-            scanQueue.async {
+        if alsoDismissSystemBanner, let current = activePopup, let banner = getLiveBanner(for: current.id) {
+            axQueue.async {
                 self.dismissBannerElement(banner, owningWindow: nil)
             }
         }
@@ -836,6 +910,12 @@ final class NotificationService: ObservableObject {
             markReadInHistory(id: curID)
         }
         advanceOrDismissPopup()
+    }
+
+    private func getLiveBanner(for id: UUID) -> AXUIElement? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return liveBannerElements[id]
     }
 
     func dismissAllPopups() {
@@ -990,7 +1070,7 @@ final class NotificationService: ObservableObject {
             }
             return
         }
-        if let keyword = action.axKeyword, let banner = liveBannerElements[notif.id] {
+        if let keyword = action.axKeyword, let banner = getLiveBanner(for: notif.id) {
             DispatchQueue.global(qos: .userInitiated).async {
                 _ = self.pressAXAction(on: banner, matching: [keyword.lowercased()], maxDepth: 12)
             }
@@ -1016,7 +1096,7 @@ final class NotificationService: ObservableObject {
             dismissPopup()
             return
         }
-        if let banner = liveBannerElements[notif.id] {
+        if let banner = getLiveBanner(for: notif.id) {
             DispatchQueue.global(qos: .userInitiated).async {
                 if self.pressAXAction(on: banner, matching: ["mark as read", "read"], maxDepth: 10) {
                     return
@@ -1051,7 +1131,7 @@ final class NotificationService: ObservableObject {
             }
         }
 
-        if let banner = liveBannerElements[notif.id] {
+        if let banner = getLiveBanner(for: notif.id) {
             DispatchQueue.global(qos: .userInitiated).async {
                 if AXUIElementPerformAction(banner, kAXPressAction as CFString) != .success {
                     DispatchQueue.main.async { self.activateApp(named: notif.appName, bundleID: notif.bundleID) }
@@ -1072,7 +1152,7 @@ final class NotificationService: ObservableObject {
             return
         }
 
-        let banner = liveBannerElements[notif.id]
+        let banner = getLiveBanner(for: notif.id)
         let hasAX = AXIsProcessTrusted()
         dismissPopup()
 
@@ -1290,7 +1370,7 @@ final class NotificationService: ObservableObject {
         }
 
         let now = Date()
-        recentDedupeRecords = recentDedupeRecords.filter { now.timeIntervalSince($0.date) < 45 }
+        pruneDedupeRecords(now: now)
 
         for window in windows {
             let winSubrole = (axString(window, kAXSubroleAttribute) ?? "").lowercased()
@@ -1325,9 +1405,6 @@ final class NotificationService: ObservableObject {
                 let shouldDismissThisBanner = autoDismiss
                 if shouldDismissThisBanner {
                     dismissBannerElement(banner, owningWindow: nil)
-                    if canReadNotificationDB && readNotificationDatabase {
-                        bannerSilencer.applyZeroFlashSuppression(canReadDB: true, forceCheck: true)
-                    }
                 }
 
                 // Never attach dead AX custom action buttons if the underlying macOS banner was dismissed
@@ -1443,7 +1520,7 @@ final class NotificationService: ObservableObject {
         }
 
         let avatar = extractAvatarImage(from: banner, depth: 0, maxDepth: 10)
-        let dedupe = makeDedupeKey(appName: appName, title: title, body: finalBody)
+        let dedupe = makeDedupeKey(appName: appName, bundleID: bundleID, title: title, body: finalBody)
 
         let notif = CapturedNotification(
             dedupeKey: dedupe,
@@ -1562,16 +1639,28 @@ final class NotificationService: ObservableObject {
         return nil
     }
 
-    // MARK: - Smart Cross-Source Deduplication
+    // MARK: - Smart Cross-Source Deduplication (Thread-Safe)
 
-    private func makeDedupeKey(appName: String, title: String, body: String) -> String {
+    private func pruneDedupeRecords(now: Date) {
+        stateLock.lock()
+        recentDedupeRecords.removeAll { now.timeIntervalSince($0.date) >= 45 }
+        stateLock.unlock()
+    }
+
+    private func makeDedupeKey(appName: String, bundleID: String = "", title: String, body: String) -> String {
+        let appKey = (bundleID.isEmpty ? appName : bundleID)
+            .replacingOccurrences(of: "_SYSTEM_CENTER_:", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let b = body.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return "\(t)|\(b)"
+        return "\(appKey)|\(t)|\(b)"
     }
 
     private func normalizedContentSignature(_ notif: CapturedNotification) -> (appKey: String, normText: String) {
-        let appKey = (notif.bundleID.isEmpty ? notif.appName : notif.bundleID).lowercased()
+        let appKey = (notif.bundleID.isEmpty ? notif.appName : notif.bundleID)
+            .replacingOccurrences(of: "_SYSTEM_CENTER_:", with: "")
+            .lowercased()
         let combined = "\(notif.title) \(notif.subtitle) \(notif.body)"
             .lowercased()
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
@@ -1582,14 +1671,28 @@ final class NotificationService: ObservableObject {
 
     private func findDuplicateRecentID(for candidate: CapturedNotification, now: Date) -> UUID? {
         let sig = normalizedContentSignature(candidate)
-        for rec in recentDedupeRecords where now.timeIntervalSince(rec.date) < 14 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        for rec in recentDedupeRecords where now.timeIntervalSince(rec.date) < 10 {
             if rec.key == candidate.dedupeKey {
                 return rec.id
             }
             if !sig.normText.isEmpty && !rec.normText.isEmpty {
-                let sameOrRelatedApp = (rec.appKey == sig.appKey) || rec.appKey.contains(sig.appKey) || sig.appKey.contains(rec.appKey)
-                if sameOrRelatedApp && (rec.normText == sig.normText || rec.normText.contains(sig.normText) || sig.normText.contains(rec.normText)) {
+                let sameOrRelatedApp = (rec.appKey == sig.appKey)
+                    || (!rec.appKey.isEmpty && !sig.appKey.isEmpty && (rec.appKey.contains(sig.appKey) || sig.appKey.contains(rec.appKey)))
+                guard sameOrRelatedApp else { continue }
+                if rec.normText == sig.normText {
                     return rec.id
+                }
+                // Cross-source AX vs DB truncation match ONLY when shorter string is >= 12 chars and >= 70% of longer
+                // (never drops short real messages like "ok", "hi", "yes", etc.)
+                let shorter = min(rec.normText.count, sig.normText.count)
+                let longer = max(rec.normText.count, sig.normText.count)
+                if shorter >= 12 && Double(shorter) / Double(longer) >= 0.70 {
+                    if rec.normText.hasPrefix(sig.normText) || sig.normText.hasPrefix(rec.normText) {
+                        return rec.id
+                    }
                 }
             }
         }
@@ -1598,12 +1701,16 @@ final class NotificationService: ObservableObject {
 
     private func recordDedupe(_ notif: CapturedNotification, now: Date) {
         let sig = normalizedContentSignature(notif)
+        stateLock.lock()
         recentDedupeRecords.append((key: notif.dedupeKey, appKey: sig.appKey, normText: sig.normText, date: now, id: notif.id))
+        stateLock.unlock()
     }
 
     private func upgradeExistingNotificationFromAX(id: UUID, from axParsed: CapturedNotification, banner: AXUIElement?) {
         if let banner {
+            stateLock.lock()
             liveBannerElements[id] = banner
+            stateLock.unlock()
         }
         guard !axParsed.customActions.isEmpty || axParsed.avatarImage != nil || axParsed.canReply else { return }
         DispatchQueue.main.async {
@@ -1784,13 +1891,14 @@ final class NotificationService: ObservableObject {
     }
 
     func checkDatabaseAccess() {
-        scanQueue.async { [weak self] in
+        dbQueue.async { [weak self] in
             guard let self else { return }
             let path = self.resolveNotificationDBPath()
             if let path {
                 self.installDBFileWatchersIfNeeded(dbPath: path)
             }
             let readable = path != nil
+            self.setDBReadable(readable)
             DispatchQueue.main.async {
                 let changed = (self.canReadNotificationDB != readable)
                 self.canReadNotificationDB = readable
@@ -1801,6 +1909,48 @@ final class NotificationService: ObservableObject {
                 }
             }
         }
+    }
+
+    private func setDBReadable(_ readable: Bool) {
+        stateLock.lock()
+        dbReadableFlag = readable
+        stateLock.unlock()
+    }
+
+    private func isDBReadable() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return dbReadableFlag
+    }
+
+    private func closeDBHandle() {
+        if let db = dbHandle {
+            sqlite3_close(db)
+            dbHandle = nil
+            dbHandlePath = nil
+            dbHandleInode = 0
+        }
+    }
+
+    private func openOrReuseDBHandle(at dbPath: String) -> OpaquePointer? {
+        var st = stat()
+        let curInode: ino_t = stat(dbPath, &st) == 0 ? st.st_ino : 0
+        if let existing = dbHandle, dbHandlePath == dbPath, (curInode == 0 || dbHandleInode == curInode) {
+            return existing
+        }
+        closeDBHandle()
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+        guard rc == SQLITE_OK, let opened = db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        sqlite3_busy_timeout(opened, 1500)
+        sqlite3_exec(opened, "PRAGMA read_uncommitted = 1;", nil, nil, nil)
+        dbHandle = opened
+        dbHandlePath = dbPath
+        dbHandleInode = curInode
+        return opened
     }
 
     private func resolveNotificationDBPath() -> String? {
@@ -1830,71 +1980,151 @@ final class NotificationService: ObservableObject {
 
     private func scanNotificationDatabaseSync(force: Bool) {
         guard let dbPath = watchedDBPath ?? resolveNotificationDBPath() else {
+            closeDBHandle()
+            setDBReadable(false)
             DispatchQueue.main.async {
                 self.canReadNotificationDB = false
                 self.refreshSuppressionStatus()
             }
             return
         }
-        if !canReadNotificationDB {
+        if !isDBReadable() {
+            setDBReadable(true)
             DispatchQueue.main.async {
                 self.canReadNotificationDB = true
                 self.syncSystemSuppressionEngine(force: true)
             }
         }
 
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else { return }
-        defer { sqlite3_close(db) }
+        guard let db = openOrReuseDBHandle(at: dbPath) else {
+            return
+        }
 
-        sqlite3_exec(db, "PRAGMA read_uncommitted = 1;", nil, nil, nil)
-
+        // First scan: baseline existing records so startup never replays old notifications
         if lastDBRecID < 0 {
             var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(rec_id), 0) FROM record", -1, &stmt, nil) == SQLITE_OK {
-                if sqlite3_step(stmt) == SQLITE_ROW {
-                    lastDBRecID = sqlite3_column_int64(stmt, 0)
+            if sqlite3_prepare_v2(db, "SELECT rec_id, COALESCE(delivered_date, 0) FROM record ORDER BY rec_id DESC LIMIT 100", -1, &stmt, nil) == SQLITE_OK {
+                var maxID: Int64 = 0
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let recID = sqlite3_column_int64(stmt, 0)
+                    let del = sqlite3_column_double(stmt, 1)
+                    if recID > maxID { maxID = recID }
+                    seenRecordDeliveredDates[recID] = del
                 }
                 sqlite3_finalize(stmt)
+                lastDBRecID = maxID
+            } else {
+                closeDBHandle()
             }
             return
         }
 
+        // Fetch any newly inserted rows (rec_id > lastDBRecID) in batches so bursts are never dropped
         let sql = """
-        SELECT r.rec_id, a.identifier, r.data
+        SELECT r.rec_id, a.identifier, r.data, COALESCE(r.delivered_date, 0)
         FROM record r
         JOIN app a ON r.app_id = a.app_id
         WHERE r.rec_id > ?
         ORDER BY r.rec_id ASC
-        LIMIT 15
+        LIMIT 100
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, lastDBRecID)
-
         let now = Date()
-        recentDedupeRecords = recentDedupeRecords.filter { now.timeIntervalSince($0.date) < 45 }
+        pruneDedupeRecords(now: now)
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let recID = sqlite3_column_int64(stmt, 0)
-            if recID > lastDBRecID {
-                lastDBRecID = recID
+        var batches = 0
+        while batches < 5 {
+            batches += 1
+            var stmt: OpaquePointer?
+            let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard prepRC == SQLITE_OK else {
+                closeDBHandle()
+                break
             }
+            sqlite3_bind_int64(stmt, 1, lastDBRecID)
 
-            let bundleID = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-            guard bundleID != "com.amin.NotchPulse" else { continue }
-            guard let blobPtr = sqlite3_column_blob(stmt, 2) else { continue }
-            let blobLen = Int(sqlite3_column_bytes(stmt, 2))
-            guard blobLen > 0 else { continue }
-            let plistData = Data(bytes: blobPtr, count: blobLen)
+            var fetchedCount = 0
+            while true {
+                let stepRC = sqlite3_step(stmt)
+                if stepRC == SQLITE_ROW {
+                    fetchedCount += 1
+                    let recID = sqlite3_column_int64(stmt, 0)
+                    let delivered = sqlite3_column_double(stmt, 3)
+                    if recID > lastDBRecID {
+                        lastDBRecID = recID
+                    }
+                    seenRecordDeliveredDates[recID] = delivered
 
-            guard let parsed = parseNotificationPlist(plistData, bundleID: bundleID) else { continue }
-            if findDuplicateRecentID(for: parsed, now: now) != nil {
-                continue
+                    let bundleID = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                    guard bundleID != "com.amin.NotchPulse" else { continue }
+                    guard let blobPtr = sqlite3_column_blob(stmt, 2) else { continue }
+                    let blobLen = Int(sqlite3_column_bytes(stmt, 2))
+                    guard blobLen > 0 else { continue }
+                    let plistData = Data(bytes: blobPtr, count: blobLen)
+
+                    guard let parsed = parseNotificationPlist(plistData, bundleID: bundleID) else { continue }
+                    if findDuplicateRecentID(for: parsed, now: now) != nil {
+                        continue
+                    }
+                    recordDedupe(parsed, now: now)
+                    enqueueOrShow(parsed, axBanner: nil)
+                } else if stepRC == SQLITE_DONE {
+                    break
+                } else {
+                    closeDBHandle()
+                    break
+                }
             }
-            recordDedupe(parsed, now: now)
-            enqueueOrShow(parsed, axBanner: nil)
+            sqlite3_finalize(stmt)
+
+            if fetchedCount < 100 || dbHandle == nil {
+                break
+            }
+        }
+
+        // Also catch in-place notification updates (same rec_id, newer delivered_date) for recent rows
+        if let liveDB = dbHandle {
+            let updateSQL = """
+            SELECT r.rec_id, a.identifier, r.data, COALESCE(r.delivered_date, 0)
+            FROM record r
+            JOIN app a ON r.app_id = a.app_id
+            WHERE r.rec_id <= ?
+            ORDER BY r.rec_id DESC
+            LIMIT 12
+            """
+            var uStmt: OpaquePointer?
+            if sqlite3_prepare_v2(liveDB, updateSQL, -1, &uStmt, nil) == SQLITE_OK {
+                sqlite3_bind_int64(uStmt, 1, lastDBRecID)
+                while sqlite3_step(uStmt) == SQLITE_ROW {
+                    let recID = sqlite3_column_int64(uStmt, 0)
+                    let delivered = sqlite3_column_double(uStmt, 3)
+                    guard delivered > 0 else { continue }
+                    if let prev = seenRecordDeliveredDates[recID], delivered <= prev + 0.05 {
+                        continue
+                    }
+                    seenRecordDeliveredDates[recID] = delivered
+
+                    let bundleID = sqlite3_column_text(uStmt, 1).map { String(cString: $0) } ?? ""
+                    guard bundleID != "com.amin.NotchPulse" else { continue }
+                    guard let blobPtr = sqlite3_column_blob(uStmt, 2) else { continue }
+                    let blobLen = Int(sqlite3_column_bytes(uStmt, 2))
+                    guard blobLen > 0 else { continue }
+                    let plistData = Data(bytes: blobPtr, count: blobLen)
+
+                    guard let parsed = parseNotificationPlist(plistData, bundleID: bundleID) else { continue }
+                    if findDuplicateRecentID(for: parsed, now: now) != nil {
+                        continue
+                    }
+                    recordDedupe(parsed, now: now)
+                    enqueueOrShow(parsed, axBanner: nil)
+                }
+                sqlite3_finalize(uStmt)
+            }
+        }
+
+        // Keep seenRecordDeliveredDates bounded
+        if seenRecordDeliveredDates.count > 250 {
+            let cutoffID = lastDBRecID - 200
+            seenRecordDeliveredDates = seenRecordDeliveredDates.filter { $0.key >= cutoffID }
         }
     }
 
@@ -1939,7 +2169,9 @@ final class NotificationService: ObservableObject {
                 ?? sourceBundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
                 ?? appURL.deletingPathExtension().lastPathComponent
             appIcon = NSWorkspace.shared.icon(forFile: appURL.path)
-        } else if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == cleanBundleID }) {
+        } else if let running = NSWorkspace.shared.runningApplications.first(where: {
+            ($0.bundleIdentifier ?? "").localizedCaseInsensitiveCompare(cleanBundleID) == .orderedSame
+        }) {
             appName = running.localizedName ?? appName
             appIcon = running.icon
         }
@@ -1957,7 +2189,7 @@ final class NotificationService: ObservableObject {
             body: displayBody
         )
 
-        let dedupe = makeDedupeKey(appName: appName, title: displayTitle, body: displayBody)
+        let dedupe = makeDedupeKey(appName: appName, bundleID: bundleID, title: displayTitle, body: displayBody)
 
         return CapturedNotification(
             dedupeKey: dedupe,
@@ -1984,15 +2216,30 @@ final class NotificationService: ObservableObject {
         if let str = value as? String {
             let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return "" }
+            // Only attempt localization lookup / format interpolation when locArgs are actually present
+            // or the string exists as a localization key (prevents crashes on literal "%" in user messages).
             if let bundle {
-                let localized = bundle.localizedString(forKey: trimmed, value: trimmed, table: nil)
-                if let args = locArgs, !args.isEmpty {
-                    let cArgs = args.map { "\($0)" as CVarArg }
-                    return String(format: localized, arguments: cArgs)
+                let sentinel = "__NOTCHP_LOC_MISS__"
+                let localized = bundle.localizedString(forKey: trimmed, value: sentinel, table: nil)
+                let resolved = (localized == sentinel) ? trimmed : localized
+                if let args = locArgs, !args.isEmpty, resolved.contains("%") {
+                    let nsArgs: [CVarArg] = args.map { arg -> CVarArg in
+                        if let n = arg as? NSNumber { return n }
+                        return String(describing: arg) as NSString
+                    }
+                    // Only format when argument count matches placeholder count to avoid SIGSEGV
+                    let placeholderCount = resolved.components(separatedBy: "%").count - 1 - (resolved.components(separatedBy: "%%").count - 1) * 2
+                    if placeholderCount > 0 && placeholderCount <= nsArgs.count {
+                        return NSString(format: resolved, locale: Locale.current, arguments: getVaList(Array(nsArgs.prefix(placeholderCount)))) as String
+                    }
                 }
-                return localized
+                return resolved
             }
             return trimmed
+        }
+        if let rawData = value as? Data,
+           let nested = try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil) {
+            return extractTextValue(nested, bundle: bundle, locArgs: locArgs)
         }
         if let dict = value as? [String: Any] {
             if let str = (dict["NS.string"] as? String) ?? (dict["dflt"] as? String) ?? (dict["loc-key"] as? String) {

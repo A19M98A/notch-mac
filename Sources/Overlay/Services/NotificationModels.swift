@@ -382,7 +382,7 @@ enum NotificationClassifier {
             "endpointsecurity",
             "findmy",
             "corelocation",
-            "followupd",
+            "followup",
             "akd",
             "appleid",
             "accountsd",

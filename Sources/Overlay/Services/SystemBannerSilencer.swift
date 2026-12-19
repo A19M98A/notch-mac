@@ -2,22 +2,27 @@ import Foundation
 import CoreFoundation
 
 /// Manages reversible Zero-Flash macOS banner suppression by switching regular app Alert Styles
-/// (`Banners` / `Alerts` -> `None`, keeping `Show in Notification Center` ON) inside `com.apple.ncprefs`,
-/// while strictly preserving all OS security, permission, authentication, AirDrop, Bluetooth pairing,
-/// and interactive system alerts untouched.
+/// (`Banners` / `Alerts` -> `None`, keeping `Show in Notification Center` ON) inside macOS's
+/// notification preferences store, while strictly preserving all OS security, permission,
+/// authentication, AirDrop, Bluetooth pairing, and interactive system alerts untouched.
+///
+/// Supports BOTH macOS preference layouts automatically:
+/// - macOS 26/27+ (Tahoe / newer): `~/Library/Group Containers/group.com.apple.usernoted/Library/Preferences/group.com.apple.usernoted.plist`
+/// - macOS 12–15: `com.apple.ncprefs` / `~/Library/Preferences/com.apple.ncprefs.plist`
 ///
 /// Key macOS reliability details:
 /// - Never silences protected OS/permission entries (`NotificationClassifier.isProtectedSystemBundleID`).
 /// - Self-heals on startup if an earlier build previously silenced any protected system entry.
-/// - Uses `killall -9 usernoted` after `CFPreferencesAppSynchronize` so `usernoted` cannot flush
-///   stale in-memory preferences back over `cfprefsd` on `SIGTERM`.
-/// - Notifies `onDaemonsReloaded` so `NotificationService` immediately re-attaches its WAL watcher.
+/// - Never reloads `usernoted` unless flags actually changed, with a cooldown to prevent restart loops
+///   or dropped in-flight notifications.
+/// - Notifies `onDaemonsReloaded` so `NotificationService` immediately re-attaches its WAL & dir watchers.
 final class SystemBannerSilencer {
 
     enum SuppressionStatus: Equatable {
         case disabled
         case zeroFlashActive(silencedApps: Int)
         case axInterceptorOnly
+        case writeFailed(String)
         case awaitingPermissions
 
         var shortBadge: String {
@@ -28,6 +33,8 @@ final class SystemBannerSilencer {
                 return "System Hidden · Zero-Flash"
             case .axInterceptorOnly:
                 return "System Hidden · Instant AX"
+            case .writeFailed:
+                return "Hide System · Retry Needed"
             case .awaitingPermissions:
                 return "Permission Needed"
             }
@@ -41,6 +48,8 @@ final class SystemBannerSilencer {
                 return "Regular banners disabled system-wide (\(count) apps). OS permission prompts stay untouched."
             case .axInterceptorOnly:
                 return "Dismissing regular banners via Accessibility. Grant Full Disk Access for zero-flash hiding."
+            case .writeFailed(let reason):
+                return "Could not update macOS notification prefs (\(reason)). Falling back to Instant AX."
             case .awaitingPermissions:
                 return "Grant Full Disk Access or Accessibility so NotchPulse can hide macOS banners."
             }
@@ -52,7 +61,19 @@ final class SystemBannerSilencer {
         }
     }
 
-    private static let domain: CFString = "com.apple.ncprefs" as CFString
+    private enum PrefsBackend {
+        case groupContainerPlist(URL) // macOS 26/27+
+        case legacyNCPrefs(URL)       // macOS 12–15 (`com.apple.ncprefs`)
+
+        var fileURL: URL {
+            switch self {
+            case .groupContainerPlist(let url), .legacyNCPrefs(let url):
+                return url
+            }
+        }
+    }
+
+    private static let legacyDomain: CFString = "com.apple.ncprefs" as CFString
     /// Bit 3 (8) = Banners, Bit 4 (16) = Alerts. Clearing both sets Alert Style to "None".
     private static let alertStyleMask: Int64 = (1 << 3) | (1 << 4)
     /// Bit 0 (1) = Hide from Notification Center. Clearing bit 0 ensures `usernoted` still writes to `db2/db`.
@@ -62,15 +83,26 @@ final class SystemBannerSilencer {
 
     private let queue = DispatchQueue(label: "com.amin.notchpulse.bannersilencer", qos: .utility)
     private let backupURL: URL
-    private let ncprefsURL: URL
+    private let groupContainerPlistURL: URL
+    private let legacyNCPrefsURL: URL
+    private let stateLock = NSLock()
     private var lastSyncCheck: Date = .distantPast
+    private var lastDaemonReload: Date = .distantPast
+    private var _lastWriteError: String? = nil
+
+    var lastWriteError: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastWriteError
+    }
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let configDir = "\(home)/.config/overlay"
         try? FileManager.default.createDirectory(atPath: configDir, withIntermediateDirectories: true)
         self.backupURL = URL(fileURLWithPath: "\(configDir)/ncprefs_backup.json")
-        self.ncprefsURL = URL(fileURLWithPath: "\(home)/Library/Preferences/com.apple.ncprefs.plist")
+        self.groupContainerPlistURL = URL(fileURLWithPath: "\(home)/Library/Group Containers/group.com.apple.usernoted/Library/Preferences/group.com.apple.usernoted.plist")
+        self.legacyNCPrefsURL = URL(fileURLWithPath: "\(home)/Library/Preferences/com.apple.ncprefs.plist")
     }
 
     var hasActiveBackup: Bool {
@@ -82,6 +114,28 @@ final class SystemBannerSilencer {
         loadBackup()?.count ?? 0
     }
 
+    private func setLastWriteError(_ msg: String?) {
+        stateLock.lock()
+        _lastWriteError = msg
+        stateLock.unlock()
+    }
+
+    /// Detects whether this macOS version stores notification preferences inside the
+    /// `group.com.apple.usernoted` Group Container (macOS 26/27+) or legacy `com.apple.ncprefs` (macOS 12–15).
+    private func resolveBackend() -> PrefsBackend? {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: groupContainerPlistURL.path) {
+            return .groupContainerPlist(groupContainerPlistURL)
+        }
+        if fm.fileExists(atPath: legacyNCPrefsURL.path) {
+            return .legacyNCPrefs(legacyNCPrefsURL)
+        }
+        if let cfVal = CFPreferencesCopyAppValue("apps" as CFString, Self.legacyDomain) as? [[String: Any]], !cfVal.isEmpty {
+            return .legacyNCPrefs(legacyNCPrefsURL)
+        }
+        return nil
+    }
+
     /// Ensures any protected macOS permission/security system centers that might have been silenced
     /// by an earlier build are immediately restored to their original flags.
     func restoreProtectedSystemEntriesIfNeeded() {
@@ -90,7 +144,7 @@ final class SystemBannerSilencer {
         }
     }
 
-    /// Applies zero-flash banner suppression to regular notification apps in `com.apple.ncprefs`
+    /// Applies zero-flash banner suppression to regular notification apps in macOS notification prefs
     /// while skipping all protected OS permission / security / interactive system centers.
     func applyZeroFlashSuppression(canReadDB: Bool, forceCheck: Bool = false, completion: ((Int) -> Void)? = nil) {
         guard canReadDB else {
@@ -99,11 +153,21 @@ final class SystemBannerSilencer {
         }
 
         let now = Date()
-        if !forceCheck && now.timeIntervalSince(lastSyncCheck) < 25 {
+        stateLock.lock()
+        let sinceLastCheck = now.timeIntervalSince(lastSyncCheck)
+        let sinceLastReload = now.timeIntervalSince(lastDaemonReload)
+        if !forceCheck && sinceLastCheck < 60 {
+            stateLock.unlock()
+            completion?(backedUpCount)
+            return
+        }
+        if sinceLastReload < 5 {
+            stateLock.unlock()
             completion?(backedUpCount)
             return
         }
         lastSyncCheck = now
+        stateLock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
@@ -145,9 +209,9 @@ final class SystemBannerSilencer {
         guard var backup = loadBackup(), !backup.isEmpty else { return }
         let protectedKeys = backup.keys.filter { !shouldSilenceBundleID($0) }
         guard !protectedKeys.isEmpty else { return }
+        guard let backend = resolveBackend() else { return }
 
-        CFPreferencesAppSynchronize(Self.domain)
-        guard var apps = readAppsArray() else { return }
+        guard var apps = readAppsArray(backend: backend) else { return }
 
         var changed = false
         for i in apps.indices {
@@ -171,15 +235,19 @@ final class SystemBannerSilencer {
             saveBackup(backup)
         }
 
-        if changed && writeAppsArray(apps) {
+        if changed && writeAppsArray(apps, backend: backend) {
             reloadNotificationDaemons()
         }
     }
 
     private func performSilencePass() -> Int {
-        CFPreferencesAppSynchronize(Self.domain)
+        guard let backend = resolveBackend() else {
+            setLastWriteError("Notification prefs file not found")
+            return 0
+        }
 
-        guard var apps = readAppsArray() else {
+        guard var apps = readAppsArray(backend: backend) else {
+            setLastWriteError("Full Disk Access required")
             return 0
         }
 
@@ -217,11 +285,14 @@ final class SystemBannerSilencer {
 
         if modifiedCount > 0 {
             saveBackup(backup)
-            if writeAppsArray(apps) {
+            if writeAppsArray(apps, backend: backend) {
+                setLastWriteError(nil)
                 reloadNotificationDaemons()
             } else {
                 return 0
             }
+        } else if !backup.isEmpty {
+            setLastWriteError(nil)
         }
 
         return backup.count
@@ -229,11 +300,12 @@ final class SystemBannerSilencer {
 
     private func performRestorePass() -> Bool {
         guard let backup = loadBackup(), !backup.isEmpty else {
+            setLastWriteError(nil)
             return false
         }
-
-        CFPreferencesAppSynchronize(Self.domain)
-        guard var apps = readAppsArray() else {
+        guard let backend = resolveBackend(),
+              var apps = readAppsArray(backend: backend) else {
+            setLastWriteError("Could not read notification prefs to restore")
             return false
         }
 
@@ -252,8 +324,9 @@ final class SystemBannerSilencer {
 
         var ok = true
         if changed {
-            ok = writeAppsArray(apps)
+            ok = writeAppsArray(apps, backend: backend)
             if ok {
+                setLastWriteError(nil)
                 reloadNotificationDaemons()
             }
         }
@@ -264,44 +337,81 @@ final class SystemBannerSilencer {
         return ok
     }
 
-    private func readAppsArray() -> [[String: Any]]? {
-        if let cfVal = CFPreferencesCopyAppValue("apps" as CFString, Self.domain) as? [[String: Any]], !cfVal.isEmpty {
-            return cfVal
-        }
-        guard let data = try? Data(contentsOf: ncprefsURL),
-              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-              let apps = plist["apps"] as? [[String: Any]], !apps.isEmpty else {
+    private func readAppsArray(backend: PrefsBackend) -> [[String: Any]]? {
+        switch backend {
+        case .groupContainerPlist(let url):
+            // Prefer reading the file directly so we always see the real on-disk state
+            if let data = try? Data(contentsOf: url),
+               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+               let apps = plist["apps"] as? [[String: Any]], !apps.isEmpty {
+                return apps
+            }
             return nil
+
+        case .legacyNCPrefs(let url):
+            CFPreferencesAppSynchronize(Self.legacyDomain)
+            if let cfVal = CFPreferencesCopyAppValue("apps" as CFString, Self.legacyDomain) as? [[String: Any]], !cfVal.isEmpty {
+                return cfVal
+            }
+            guard let data = try? Data(contentsOf: url),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  let apps = plist["apps"] as? [[String: Any]], !apps.isEmpty else {
+                return nil
+            }
+            return apps
         }
-        return apps
     }
 
-    private func writeAppsArray(_ apps: [[String: Any]]) -> Bool {
-        CFPreferencesSetAppValue("apps" as CFString, apps as CFPropertyList, Self.domain)
-        let synced = CFPreferencesAppSynchronize(Self.domain)
-
-        // Also persist directly if CFPreferences sync did not succeed
-        if !synced {
-            guard let existingData = try? Data(contentsOf: ncprefsURL),
-                  var root = try? PropertyListSerialization.propertyList(from: existingData, options: [.mutableContainers], format: nil) as? [String: Any] else {
-                return false
-            }
-            root["apps"] = apps
-            guard let outData = try? PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0) else {
-                return false
-            }
+    private func writeAppsArray(_ apps: [[String: Any]], backend: PrefsBackend) -> Bool {
+        switch backend {
+        case .groupContainerPlist(let url):
             do {
-                try outData.write(to: ncprefsURL, options: .atomic)
+                let existingData = try Data(contentsOf: url)
+                guard var root = try PropertyListSerialization.propertyList(from: existingData, options: [.mutableContainers], format: nil) as? [String: Any] else {
+                    setLastWriteError("Invalid plist format")
+                    return false
+                }
+                root["apps"] = apps
+                let outData = try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
+                // Write atomically to disk AND update CFPreferences cache for the exact plist path
+                try outData.write(to: url, options: .atomic)
+                CFPreferencesSetAppValue("apps" as CFString, apps as CFPropertyList, url.path as CFString)
+                _ = CFPreferencesAppSynchronize(url.path as CFString)
+                return true
             } catch {
+                setLastWriteError(error.localizedDescription)
                 return false
             }
+
+        case .legacyNCPrefs(let url):
+            CFPreferencesSetAppValue("apps" as CFString, apps as CFPropertyList, Self.legacyDomain)
+            let synced = CFPreferencesAppSynchronize(Self.legacyDomain)
+            if !synced {
+                do {
+                    let existingData = try Data(contentsOf: url)
+                    guard var root = try PropertyListSerialization.propertyList(from: existingData, options: [.mutableContainers], format: nil) as? [String: Any] else {
+                        setLastWriteError("Invalid plist format")
+                        return false
+                    }
+                    root["apps"] = apps
+                    let outData = try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
+                    try outData.write(to: url, options: .atomic)
+                } catch {
+                    setLastWriteError(error.localizedDescription)
+                    return false
+                }
+            }
+            return true
         }
-        return true
     }
 
-    /// Force-reloads `usernoted` (`-9`) so it cannot flush stale in-memory preferences over `cfprefsd` on exit,
-    /// then reloads `NotificationCenter` and notifies `NotificationService` to re-attach its WAL watcher.
+    /// Reloads `usernoted` (`-9` so it cannot flush stale in-memory preferences over disk)
+    /// and `NotificationCenter`, then notifies `NotificationService` to re-attach watchers.
     private func reloadNotificationDaemons() {
+        stateLock.lock()
+        lastDaemonReload = Date()
+        stateLock.unlock()
+
         for procName in ["usernoted", "NotificationCenter"] {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")

@@ -514,6 +514,24 @@ struct NotchSettingsView: View {
                             .foregroundStyle(.black)
                             .buttonStyle(.plain)
                         }
+                    } else if hideSystem, case .writeFailed = status {
+                        HStack(spacing: 6) {
+                            Text("Could not update macOS notification settings yet. Tap Retry to apply zero-flash hiding.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange.opacity(0.9))
+                                .lineLimit(2)
+                            Spacer()
+                            Button("Retry") {
+                                notificationService.syncSystemSuppressionEngine(force: true)
+                                flashHint("Retrying system banner suppression…")
+                            }
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.orange))
+                            .foregroundStyle(.black)
+                            .buttonStyle(.plain)
+                        }
                     } else if notificationService.bannerSilencer.hasActiveBackup {
                         HStack {
                             Text("Protected OS permission & security prompts remain untouched. Regular banners restore automatically when turned off.")

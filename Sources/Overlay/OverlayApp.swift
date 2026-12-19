@@ -97,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appState.notificationService.restoreSystemBannersBeforeQuitIfNeeded()
         appState.perAppMixer.teardownAllTaps()
         appState.virtualMicService.stopMix()
         appState.inputAudio.stopFXEngine()

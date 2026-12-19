@@ -153,6 +153,7 @@ struct NotificationsTabView: View {
             switch status {
             case .zeroFlashActive: return .green
             case .axInterceptorOnly: return .cyan
+            case .writeFailed: return .orange
             case .awaitingPermissions: return .orange
             case .disabled: return .white
             }
@@ -160,6 +161,7 @@ struct NotificationsTabView: View {
         let title: String = {
             if !on { return "System On" }
             if status == .awaitingPermissions { return "Hide: Setup" }
+            if case .writeFailed = status { return "Hide: Retry" }
             return "Hide System"
         }()
 
