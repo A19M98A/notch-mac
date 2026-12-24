@@ -120,7 +120,7 @@ final class VPNService: ObservableObject {
               let content = try? String(contentsOfFile: helperPath, encoding: .utf8) else {
             return false
         }
-        return content.contains("# overlay-vpn-core v4")
+        return content.contains("# overlay-vpn-core v5")
     }
 
     func installPasswordlessHelper(completion: @escaping (Bool, String) -> Void) {
@@ -180,9 +180,27 @@ final class VPNService: ObservableObject {
         }
     }
 
+    private static let secondaryVPNCScript = #"""
+#!/bin/sh
+case "${reason:-}" in
+  connect)
+    MTU="${INTERNAL_IP4_MTU:-1350}"
+    if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
+      ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+    fi
+    LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+    if [ -n "$LAN_GW" ] && [ -n "${VPNGATEWAY:-}" ]; then
+      route -n delete -host "$VPNGATEWAY" >/dev/null 2>&1 || true
+      route -n add -host "$VPNGATEWAY" "$LAN_GW" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0
+"""#
+
     private static let embeddedVPNCoreScript = #"""
 #!/usr/bin/env bash
-# overlay-vpn-core v4
+# overlay-vpn-core v5
 set -euo pipefail
 CMD="${1:-}"
 shift || true
@@ -226,6 +244,60 @@ case "$CMD" in
         fi
         dscacheutil -flushcache 2>/dev/null || true
         killall -HUP mDNSResponder 2>/dev/null || true
+        ;;
+    start-openconnect-secondary)
+        BIN="$1"; PID_FILE="$2"; SERVER="$3"; USER_NAME="${4:-}"; PASSWORD="${5:-}"; EXTRA_ARGS="${6:-}"; LOG_FILE="${7:-/tmp/overlay-openconnect.log}"; GATEWAY_IP="${8:-}"; APPLIED_FILE="${9:-}"
+        if [ -f "$PID_FILE" ]; then
+            OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+            [ -n "$OLD_PID" ] && (kill -INT "$OLD_PID" 2>/dev/null || kill -TERM "$OLD_PID" 2>/dev/null || true)
+            rm -f "$PID_FILE"
+            sleep 0.3
+        fi
+        LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+        if [ -n "$LAN_GW" ] && [ -n "$GATEWAY_IP" ]; then
+            route -n delete -host "$GATEWAY_IP" >/dev/null 2>&1 || true
+            if route -n add -host "$GATEWAY_IP" "$LAN_GW" >/dev/null 2>&1 && [ -n "$APPLIED_FILE" ]; then
+                echo "${GATEWAY_IP}/32" >> "$APPLIED_FILE"
+            fi
+        fi
+        VPNC_SEC="/tmp/overlay-vpnc-secondary.sh"
+        cat > "$VPNC_SEC" <<'VPNC_EOF'
+#!/bin/sh
+case "${reason:-}" in
+  connect)
+    MTU="${INTERNAL_IP4_MTU:-1350}"
+    if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
+      ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+    fi
+    LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+    if [ -n "$LAN_GW" ] && [ -n "${VPNGATEWAY:-}" ]; then
+      route -n delete -host "$VPNGATEWAY" >/dev/null 2>&1 || true
+      route -n add -host "$VPNGATEWAY" "$LAN_GW" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0
+VPNC_EOF
+        chown root:wheel "$VPNC_SEC"
+        chmod 755 "$VPNC_SEC"
+        ARGS=("--background" "--non-inter" "--pid-file=$PID_FILE" "--script=$VPNC_SEC")
+        case " $EXTRA_ARGS " in
+            *" --dtls "*|*" --no-dtls "*) ;;
+            *) ARGS+=("--no-dtls") ;;
+        esac
+        [ -n "$USER_NAME" ] && ARGS+=("--user" "$USER_NAME")
+        if [ -n "$EXTRA_ARGS" ]; then
+            EXTRA_ARR=($EXTRA_ARGS)
+            ARGS+=("${EXTRA_ARR[@]}")
+        fi
+        if [ -n "$PASSWORD" ]; then
+            ARGS+=("--passwd-on-stdin")
+            trap '' HUP
+            printf '%s\n' "$PASSWORD" | "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1
+        else
+            trap '' HUP
+            "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1 < /dev/null
+        fi
         ;;
     apply-oc-routes)
         ROUTES_FILE="$1"; APPLIED_FILE="$2"
@@ -1590,7 +1662,9 @@ esac
             return
         }
 
-        // Case 2: Primary is sing-box, Secondary is OpenConnect / FortiClient -> start OC, bind `proxy2` to its utun!
+        // Case 2: Primary is sing-box, Secondary is OpenConnect / FortiClient ->
+        // start OC in interface-only mode (NO default route/DNS hijack!), pin its server IP to LAN gateway,
+        // poll for its utun interface, then reload sing-box binding `proxy2` to it.
         if primary.proto.isSingBoxProtocol && secondary.proto.isOpenConnectProtocol {
             guard let ocBin = openConnectBinaryPath else {
                 setFeedback("openconnect not installed (brew install openconnect)", isError: true)
@@ -1600,20 +1674,21 @@ esac
             setFeedback("Starting \(secondary.displayName) as VPN #2…")
             let ocEndpoint = Self.openConnectEndpoint(for: secondary)
             let ocArgs = Self.openConnectExtraArgs(for: secondary)
+            let ocLogPath = "\(configDir)/openconnect.log"
+            let gatewayIP = Self.resolveIPv4Host(from: secondary.address) ?? ""
             runPrivilegedCoreAction(
-                command: "start-openconnect",
-                args: [ocBin, openConnectPIDFile, ocEndpoint, secondary.username, secondary.secret, ocArgs, "\(configDir)/openconnect.log"],
-                successMessage: "Linking VPN #2 tunnel…"
-            ) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self = self] in
-                    guard let self else { return }
-                    let bindIface = Self.detectNonSingBoxTunnelInterface()
-                    if bindIface.isEmpty {
-                        self.setFeedback("VPN #2 tunnel did not come up (check openconnect.log)", isError: true)
-                        return
-                    }
-                    self.reloadSingBoxDual(primary: primary, secondary: secondary, secondaryBindIface: bindIface)
-                }
+                command: "start-openconnect-secondary",
+                args: [ocBin, openConnectPIDFile, ocEndpoint, secondary.username, secondary.secret, ocArgs, ocLogPath, gatewayIP, ocAppliedRoutesFile],
+                successMessage: "Waiting for VPN #2 tunnel…",
+                onlyCompleteOnSuccess: true
+            ) { [weak self] in
+                guard let self else { return }
+                self.waitForSecondaryTunnel(
+                    attemptsRemaining: 24,
+                    primary: primary,
+                    secondary: secondary,
+                    ocLogPath: ocLogPath
+                )
             }
             return
         }
@@ -1728,6 +1803,88 @@ esac
         )
     }
 
+    private func waitForSecondaryTunnel(
+        attemptsRemaining: Int,
+        primary: VPNServerConfig,
+        secondary: VPNServerConfig,
+        ocLogPath: String
+    ) {
+        let bindIface = Self.detectNonSingBoxTunnelInterface()
+        if !bindIface.isEmpty {
+            reloadSingBoxDual(primary: primary, secondary: secondary, secondaryBindIface: bindIface)
+            return
+        }
+        let ocStillRunning = findRunningPID(pidFile: openConnectPIDFile, processMatch: "openconnect", allowSubprocessFallback: false) != nil
+        if attemptsRemaining <= 0 || (!ocStillRunning && attemptsRemaining < 20) {
+            let reason = Self.lastOpenConnectError(logPath: ocLogPath)
+            let message = reason.isEmpty
+                ? "VPN #2 tunnel did not come up (check openconnect.log)"
+                : "VPN #2 failed: \(reason)"
+            setFeedback(message, isError: true)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.waitForSecondaryTunnel(
+                attemptsRemaining: attemptsRemaining - 1,
+                primary: primary,
+                secondary: secondary,
+                ocLogPath: ocLogPath
+            )
+        }
+    }
+
+    private static func resolveIPv4Host(from rawAddress: String) -> String? {
+        var host = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let schemeRange = host.range(of: "://") {
+            host = String(host[schemeRange.upperBound...])
+        }
+        if let slashIdx = host.firstIndex(of: "/") {
+            host = String(host[..<slashIdx])
+        }
+        if let colonIdx = host.firstIndex(of: ":"), !host.contains("]") {
+            host = String(host[..<colonIdx])
+        }
+        guard !host.isEmpty else { return nil }
+        if host.split(separator: ".").count == 4 && host.allSatisfy({ $0.isNumber || $0 == "." }) {
+            return host
+        }
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else {
+            return nil
+        }
+        defer { freeaddrinfo(first) }
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur {
+            if let sa = info.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: buf)
+                    if !ip.hasPrefix("10.10.34.") { return ip }
+                }
+            }
+            cur = info.pointee.ai_next
+        }
+        return nil
+    }
+
+    private static func lastOpenConnectError(logPath: String) -> String {
+        guard let content = try? String(contentsOfFile: logPath, encoding: .utf8) else {
+            return ""
+        }
+        let lines = content.split(separator: "\n").suffix(20).map { String($0).trimmingCharacters(in: .whitespaces) }
+        let errorKeywords = ["rejected", "failed", "error", "denied", "invalid", "terminated", "timeout", "unable"]
+        for line in lines.reversed() {
+            let lower = line.lowercased()
+            if errorKeywords.contains(where: { lower.contains($0) }) {
+                return String(line.prefix(90))
+            }
+        }
+        return ""
+    }
+
     private static func openConnectEndpoint(for server: VPNServerConfig) -> String {
         let addr = server.address.trimmingCharacters(in: .whitespacesAndNewlines)
         if addr.contains("://") || addr.contains(":") || server.port <= 0 || server.port == 443 {
@@ -1838,7 +1995,7 @@ esac
 
     // MARK: - Privileged Core Runner (Passwordless sudoers helper -> fallback macOS admin prompt)
 
-    private func runPrivilegedCoreAction(command: String, args: [String], successMessage: String, onComplete: (() -> Void)? = nil) {
+    private func runPrivilegedCoreAction(command: String, args: [String], successMessage: String, onlyCompleteOnSuccess: Bool = false, onComplete: (() -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
 
@@ -1846,7 +2003,9 @@ esac
             var out = ""
 
             var usedHelper = false
-            if self.fm.isExecutableFile(atPath: self.helperPath) {
+            // If an older helper lacks `start-openconnect-secondary`, fall through to the inline command immediately
+            let helperSupportsCmd = (command != "start-openconnect-secondary") || self.isPasswordlessHelperUpToDate
+            if helperSupportsCmd && self.fm.isExecutableFile(atPath: self.helperPath) {
                 usedHelper = true
                 let res = self.runProcessWithStatus(
                     executable: "/usr/bin/sudo",
@@ -1879,10 +2038,13 @@ esac
             Thread.sleep(forTimeInterval: 0.9)
             DispatchQueue.main.async {
                 self.isBusy = false
-                onComplete?()
                 if rc == 0 {
                     self.setFeedback(successMessage, isError: false)
+                    onComplete?()
                 } else {
+                    if !onlyCompleteOnSuccess {
+                        onComplete?()
+                    }
                     let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
                     self.setFeedback(trimmed.isEmpty ? "Cancelled or failed" : String(trimmed.prefix(90)), isError: true)
                 }
@@ -1905,6 +2067,26 @@ esac
             let pwFlag = pw.isEmpty ? "" : "--passwd-on-stdin"
             let stdinRedir = pw.isEmpty ? " < /dev/null" : ""
             return "if [ -f \(q(pidF)) ]; then kill -INT $(cat \(q(pidF))) 2>/dev/null || kill -TERM $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; trap '' HUP; \(pwPipe)\(q(bin)) --background --non-inter --pid-file=\(q(pidF)) \(userArg) \(pwFlag) \(extra) \(q(srv)) >> \(q(logF)) 2>&1\(stdinRedir); dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
+        case "start-openconnect-secondary":
+            let bin = args[0], pidF = args[1], srv = args[2], usr = args[3], pw = args[4], extra = args[5]
+            let logF = args.count > 6 ? args[6] : "/tmp/overlay-openconnect.log"
+            let gwIP = args.count > 7 ? args[7] : ""
+            let appliedF = args.count > 8 ? args[8] : ""
+            let vpncB64 = Data(Self.secondaryVPNCScript.utf8).base64EncodedString()
+            let vpncSec = "/tmp/overlay-vpnc-secondary.sh"
+            let pinCmd: String
+            if !gwIP.isEmpty {
+                let rec = appliedF.isEmpty ? "" : " && echo \(q(gwIP + "/32")) >> \(q(appliedF))"
+                pinCmd = "LAN_GW=$(netstat -rn -f inet 2>/dev/null | awk '$1 == \"default\" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/ { print $2; exit }'); if [ -n \"$LAN_GW\" ]; then route -n delete -host \(q(gwIP)) >/dev/null 2>&1 || true; route -n add -host \(q(gwIP)) \"$LAN_GW\" >/dev/null 2>&1\(rec); fi; "
+            } else {
+                pinCmd = ""
+            }
+            let dtlsFlag = (extra.contains("--dtls") || extra.contains("--no-dtls")) ? "" : "--no-dtls"
+            let userArg = usr.isEmpty ? "" : "--user \(q(usr))"
+            let pwPipe = pw.isEmpty ? "" : "printf '%s\\n' \(q(pw)) | "
+            let pwFlag = pw.isEmpty ? "" : "--passwd-on-stdin"
+            let stdinRedir = pw.isEmpty ? " < /dev/null" : ""
+            return "if [ -f \(q(pidF)) ]; then kill -INT $(cat \(q(pidF))) 2>/dev/null || kill -TERM $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); sleep 0.3; fi; \(pinCmd)printf '%s' \(q(vpncB64)) | /usr/bin/base64 -d > \(q(vpncSec)) && chown root:wheel \(q(vpncSec)) && chmod 755 \(q(vpncSec)); trap '' HUP; \(pwPipe)\(q(bin)) --background --non-inter --pid-file=\(q(pidF)) --script=\(q(vpncSec)) \(dtlsFlag) \(userArg) \(pwFlag) \(extra) \(q(srv)) >> \(q(logF)) 2>&1\(stdinRedir)"
         case "apply-oc-routes":
             let routesF = args[0], appliedF = args[1]
             return "GW=$(netstat -rn -f inet 2>/dev/null | awk '$1 == \"default\" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/ { print $2; exit }'); [ -n \"$GW\" ] || exit 1; if [ -f \(q(appliedF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \(q(appliedF)); rm -f \(q(appliedF)); fi; : > \(q(appliedF)); if [ -f \(q(routesF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] || continue; route -n delete -net \"$c\" >/dev/null 2>&1 || true; if route -n add -net \"$c\" \"$GW\" >/dev/null 2>&1; then echo \"$c\" >> \(q(appliedF)); fi; done < \(q(routesF)); fi; dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# overlay-vpn-core v4
+# overlay-vpn-core v5
 # Standalone root-owned VPN core helper for Overlay (zero ocpanel/Python dependency).
 # Installed to /usr/local/libexec/overlay-vpn-core.sh (root:wheel, 0755).
 set -euo pipefail
@@ -64,6 +64,75 @@ case "$CMD" in
         fi
         dscacheutil -flushcache 2>/dev/null || true
         killall -HUP mDNSResponder 2>/dev/null || true
+        ;;
+    start-openconnect-secondary)
+        # Dual-VPN interface-only OpenConnect/FortiClient mode:
+        # Never overwrites macOS default route or system DNS; pins VPN #2 gateway to physical LAN gateway.
+        BIN="$1"
+        PID_FILE="$2"
+        SERVER="$3"
+        USER_NAME="${4:-}"
+        PASSWORD="${5:-}"
+        EXTRA_ARGS="${6:-}"
+        LOG_FILE="${7:-/tmp/overlay-openconnect.log}"
+        GATEWAY_IP="${8:-}"
+        APPLIED_FILE="${9:-}"
+        if [ -f "$PID_FILE" ]; then
+            OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+            if [ -n "$OLD_PID" ]; then
+                kill -INT "$OLD_PID" 2>/dev/null || kill -TERM "$OLD_PID" 2>/dev/null || true
+            fi
+            rm -f "$PID_FILE"
+            sleep 0.3
+        fi
+        LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+        if [ -n "$LAN_GW" ] && [ -n "$GATEWAY_IP" ]; then
+            route -n delete -host "$GATEWAY_IP" >/dev/null 2>&1 || true
+            if route -n add -host "$GATEWAY_IP" "$LAN_GW" >/dev/null 2>&1 && [ -n "$APPLIED_FILE" ]; then
+                echo "${GATEWAY_IP}/32" >> "$APPLIED_FILE"
+            fi
+        fi
+        VPNC_SEC="/tmp/overlay-vpnc-secondary.sh"
+        cat > "$VPNC_SEC" <<'VPNC_EOF'
+#!/bin/sh
+case "${reason:-}" in
+  connect)
+    MTU="${INTERNAL_IP4_MTU:-1350}"
+    if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
+      ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+    fi
+    LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+    if [ -n "$LAN_GW" ] && [ -n "${VPNGATEWAY:-}" ]; then
+      route -n delete -host "$VPNGATEWAY" >/dev/null 2>&1 || true
+      route -n add -host "$VPNGATEWAY" "$LAN_GW" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0
+VPNC_EOF
+        chown root:wheel "$VPNC_SEC"
+        chmod 755 "$VPNC_SEC"
+        ARGS=("--background" "--non-inter" "--pid-file=$PID_FILE" "--script=$VPNC_SEC")
+        case " $EXTRA_ARGS " in
+            *" --dtls "*|*" --no-dtls "*) ;;
+            *) ARGS+=("--no-dtls") ;;
+        esac
+        if [ -n "$USER_NAME" ]; then
+            ARGS+=("--user" "$USER_NAME")
+        fi
+        if [ -n "$EXTRA_ARGS" ]; then
+            # shellcheck disable=SC2206
+            EXTRA_ARR=($EXTRA_ARGS)
+            ARGS+=("${EXTRA_ARR[@]}")
+        fi
+        if [ -n "$PASSWORD" ]; then
+            ARGS+=("--passwd-on-stdin")
+            trap '' HUP
+            printf '%s\n' "$PASSWORD" | "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1
+        else
+            trap '' HUP
+            "$BIN" "${ARGS[@]}" "$SERVER" >> "$LOG_FILE" 2>&1 < /dev/null
+        fi
         ;;
     apply-oc-routes)
         ROUTES_FILE="$1"

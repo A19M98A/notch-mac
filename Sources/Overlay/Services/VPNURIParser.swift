@@ -401,6 +401,31 @@ enum VPNURIParser {
             ["port": 53, "action": "hijack-dns"]
         ]
 
+        // Always keep an external OpenConnect/FortiClient VPN #2 gateway directly on the ISP interface
+        // so reloading sing-box never loops VPN #2's own TLS tunnel through VPN #1 or itself.
+        if let sec = secondaryServer, secondaryBindInterface != nil {
+            var rawHost = sec.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let schemeRange = rawHost.range(of: "://") {
+                rawHost = String(rawHost[schemeRange.upperBound...])
+            }
+            if let slashIdx = rawHost.firstIndex(of: "/") {
+                rawHost = String(rawHost[..<slashIdx])
+            }
+            if let colonIdx = rawHost.firstIndex(of: ":"), !rawHost.contains("]") {
+                rawHost = String(rawHost[..<colonIdx])
+            }
+            rawHost = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if !rawHost.isEmpty {
+                let isIPv4 = rawHost.split(separator: ".").count == 4 && rawHost.allSatisfy { $0.isNumber || $0 == "." }
+                if isIPv4 {
+                    routeRules.append(["ip_cidr": ["\(rawHost)/32"], "outbound": "direct"])
+                } else {
+                    dnsRules.append(["domain": [rawHost], "server": "local"])
+                    routeRules.append(["domain": [rawHost], "outbound": "direct"])
+                }
+            }
+        }
+
         // Group adjacent sorted domain rules sharing (kind, outboundTag, dnsTag) to keep JSON compact & fast
         func emitDomainKind(_ kind: DomainEntry.Kind, fieldName: String) {
             let sorted = bestDomainMap.values
