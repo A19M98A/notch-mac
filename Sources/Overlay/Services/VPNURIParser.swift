@@ -257,6 +257,7 @@ enum VPNURIParser {
         mode: VPNRouteMode,
         bypassRules: [VPNRule],
         vpnRules: [VPNRule],
+        secondaryRules: [VPNRule] = [],
         secondaryServer: VPNServerConfig? = nil,
         primaryBindInterface: String? = nil,
         secondaryBindInterface: String? = nil
@@ -350,12 +351,11 @@ enum VPNURIParser {
         var vpnCIDREntries: [CIDREntry] = []    // Evaluated BEFORE ip_is_private: true
         var directCIDREntries: [CIDREntry] = [] // Evaluated AFTER ip_is_private: true
 
-        let activeRules = (mode == .vpnDefault ? bypassRules : vpnRules).filter { $0.enabled }
-        for rule in activeRules {
+        func appendRule(_ rule: VPNRule, forcedTarget: VPNRuleTarget?) {
             let t = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty else { continue }
+            guard !t.isEmpty else { return }
 
-            var resolved = rule.resolvedTarget(for: mode)
+            var resolved = forcedTarget ?? rule.resolvedTarget(for: mode)
             // If rule targets Secondary VPN but no Secondary VPN is active, safely fall back to Primary
             if resolved == .secondary && !hasSecondary {
                 resolved = .primary
@@ -381,6 +381,17 @@ enum VPNURIParser {
                     domainEntries.append(DomainEntry(kind: .regex, value: rx, specificity: rx.count, target: resolved))
                 }
             }
+        }
+
+        // 1. Primary VPN rules (controlled by VPN Default / Direct Default mode)
+        let primaryList = (mode == .vpnDefault ? bypassRules : vpnRules).filter { $0.enabled }
+        for rule in primaryList {
+            appendRule(rule, forcedTarget: nil)
+        }
+
+        // 2. Secondary VPN #2 include list (ALWAYS active regardless of Primary VPN mode)
+        for rule in secondaryRules where rule.enabled {
+            appendRule(rule, forcedTarget: .secondary)
         }
 
         // Deduplicate by (kind, value), keeping the highest-priority target (V2 > V1 > DIR)

@@ -506,6 +506,7 @@ struct VPNStoreData: Codable {
     var mode: VPNRouteMode = .vpnDefault
     var bypassRules: [VPNRule] = []
     var vpnRules: [VPNRule] = []
+    var secondaryRules: [VPNRule] = []
     var selectedServerID: String? = nil
     var secondaryServerID: String? = nil
     var autoReconnectEnabled: Bool = false
@@ -520,6 +521,7 @@ struct VPNStoreData: Codable {
         mode = try c.decodeIfPresent(VPNRouteMode.self, forKey: .mode) ?? .vpnDefault
         bypassRules = try c.decodeIfPresent([VPNRule].self, forKey: .bypassRules) ?? []
         vpnRules = try c.decodeIfPresent([VPNRule].self, forKey: .vpnRules) ?? []
+        secondaryRules = try c.decodeIfPresent([VPNRule].self, forKey: .secondaryRules) ?? []
         selectedServerID = try c.decodeIfPresent(String.self, forKey: .selectedServerID)
         secondaryServerID = try c.decodeIfPresent(String.self, forKey: .secondaryServerID)
         autoReconnectEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReconnectEnabled) ?? false

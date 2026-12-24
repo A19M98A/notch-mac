@@ -406,10 +406,33 @@ esac
 
     private func loadStore() {
         guard let data = try? Data(contentsOf: storeFileURL),
-              let decoded = try? JSONDecoder().decode(VPNStoreData.self, from: data) else {
+              var decoded = try? JSONDecoder().decode(VPNStoreData.self, from: data) else {
             return
         }
+        // Migrate any legacy rules tagged `routeTarget == .secondary` out of Primary lists
+        // into the dedicated mode-independent `secondaryRules` list.
+        var migrated = false
+        var existingSecKeys = Set(decoded.secondaryRules.map { Self.normalizeRuleTarget($0.target).lowercased() })
+        func migrateSecondary(from list: inout [VPNRule]) {
+            list.removeAll { rule in
+                guard rule.routeTarget == .secondary else { return false }
+                let key = Self.normalizeRuleTarget(rule.target).lowercased()
+                if !existingSecKeys.contains(key) {
+                    var copy = rule
+                    copy.routeTarget = .secondary
+                    decoded.secondaryRules.append(copy)
+                    existingSecKeys.insert(key)
+                }
+                migrated = true
+                return true
+            }
+        }
+        migrateSecondary(from: &decoded.bypassRules)
+        migrateSecondary(from: &decoded.vpnRules)
         self.store = decoded
+        if migrated {
+            saveStore()
+        }
     }
 
     func saveStore() {
@@ -803,6 +826,110 @@ esac
     }
 
     @discardableResult
+    func addSecondaryRuleResult(
+        target: String,
+        type: VPNRuleType? = nil,
+        label: String = "",
+        tag: String = ""
+    ) -> RuleAddResult {
+        let cleaned = Self.normalizeRuleTarget(target)
+        guard !cleaned.isEmpty else { return .invalid }
+
+        let key = cleaned.lowercased()
+        if let existing = store.secondaryRules.first(where: { Self.normalizeRuleTarget($0.target).lowercased() == key }) {
+            setFeedback("Already in VPN 2: \(existing.target)", isError: true)
+            return .duplicate(existing)
+        }
+
+        let resolvedType: VPNRuleType
+        if let type {
+            resolvedType = (type == .domain && Self.detectRuleType(for: cleaned) == .pattern) ? .pattern : type
+        } else {
+            resolvedType = Self.detectRuleType(for: cleaned)
+        }
+        let cleanTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rule = VPNRule(target: cleaned, type: resolvedType, label: label, tag: cleanTag, routeTarget: .secondary)
+        store.secondaryRules.append(rule)
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Added \(cleaned) to VPN 2")
+        return .added(rule)
+    }
+
+    func moveRuleToSecondary(_ rule: VPNRule) {
+        let key = Self.normalizeRuleTarget(rule.target).lowercased()
+        if store.mode == .vpnDefault {
+            store.bypassRules.removeAll { $0.id == rule.id }
+        } else {
+            store.vpnRules.removeAll { $0.id == rule.id }
+        }
+        if !store.secondaryRules.contains(where: { Self.normalizeRuleTarget($0.target).lowercased() == key }) {
+            var copy = rule
+            copy.routeTarget = .secondary
+            store.secondaryRules.append(copy)
+        }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Moved \(rule.target) to VPN 2")
+    }
+
+    func moveRuleToPrimary(_ rule: VPNRule) {
+        let key = Self.normalizeRuleTarget(rule.target).lowercased()
+        store.secondaryRules.removeAll { $0.id == rule.id }
+        if !activeRules.contains(where: { Self.normalizeRuleTarget($0.target).lowercased() == key }) {
+            var copy = rule
+            copy.routeTarget = .auto
+            if store.mode == .vpnDefault {
+                store.bypassRules.append(copy)
+            } else {
+                store.vpnRules.append(copy)
+            }
+        }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Moved \(rule.target) to VPN 1 (\(store.mode.shortTitle))")
+    }
+
+    func toggleSecondaryRule(_ rule: VPNRule) {
+        if let idx = store.secondaryRules.firstIndex(where: { $0.id == rule.id }) {
+            store.secondaryRules[idx].enabled.toggle()
+            if liveStatus.connected { hasPendingRuleChanges = true }
+            saveStore()
+        }
+    }
+
+    func deleteSecondaryRule(_ rule: VPNRule) {
+        store.secondaryRules.removeAll { $0.id == rule.id }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+    }
+
+    func updateSecondaryRuleTag(_ rule: VPNRule, tag: String) {
+        let cleanTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let idx = store.secondaryRules.firstIndex(where: { $0.id == rule.id }) {
+            store.secondaryRules[idx].tag = cleanTag
+            saveStore()
+        }
+    }
+
+    func setSecondaryRulesEnabled(_ rules: [VPNRule], enabled: Bool) {
+        let ids = Set(rules.map(\.id))
+        for i in store.secondaryRules.indices where ids.contains(store.secondaryRules[i].id) {
+            store.secondaryRules[i].enabled = enabled
+        }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("\(enabled ? "Enabled" : "Disabled") \(ids.count) VPN 2 URL(s)")
+    }
+
+    func deleteSecondaryRules(_ rules: [VPNRule]) {
+        let ids = Set(rules.map(\.id))
+        store.secondaryRules.removeAll { ids.contains($0.id) }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Removed \(ids.count) VPN 2 URL(s)")
+    }
+
     func addRuleResult(
         target: String,
         type: VPNRuleType? = nil,
@@ -916,7 +1043,7 @@ esac
         isRefreshingBypass = true
         setFeedback("Refreshing DNS & bypass IPs…")
 
-        let rulesSnapshot = activeRules.filter(\.enabled)
+        let rulesSnapshot = (activeRules + store.secondaryRules).filter(\.enabled)
         let hasGoogleService = rulesSnapshot.contains { $0.target.lowercased() == "service:google" }
 
         if hasGoogleService {
@@ -1202,9 +1329,10 @@ esac
                 store.subscriptions.append(contentsOf: decoded.subscriptions)
                 store.bypassRules.append(contentsOf: decoded.bypassRules)
                 store.vpnRules.append(contentsOf: decoded.vpnRules)
+                store.secondaryRules.append(contentsOf: decoded.secondaryRules)
                 store.mode = decoded.mode
                 saveStore()
-                setFeedback("Imported \(decoded.servers.count) servers & \(decoded.bypassRules.count + decoded.vpnRules.count) rules")
+                setFeedback("Imported \(decoded.servers.count) servers & \(decoded.bypassRules.count + decoded.vpnRules.count + decoded.secondaryRules.count) rules")
             } else if let text = String(data: data, encoding: .utf8) {
                 let parsed = VPNURIParser.parseMany(text)
                 if !parsed.isEmpty {
@@ -1597,7 +1725,8 @@ esac
                 server: server,
                 mode: store.mode,
                 bypassRules: store.bypassRules,
-                vpnRules: store.vpnRules
+                vpnRules: store.vpnRules,
+                secondaryRules: store.secondaryRules
             )
             guard let data = try? JSONSerialization.data(withJSONObject: configObj, options: [.prettyPrinted]) else {
                 isBusy = false
@@ -1776,6 +1905,7 @@ esac
             mode: store.mode,
             bypassRules: store.bypassRules,
             vpnRules: store.vpnRules,
+            secondaryRules: store.secondaryRules,
             secondaryServer: secondary,
             primaryBindInterface: primaryBindIface,
             secondaryBindInterface: secondaryBindIface
