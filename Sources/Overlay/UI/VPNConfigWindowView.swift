@@ -51,6 +51,7 @@ struct VPNConfigWindowView: View {
     @State private var newRuleLabel: String = ""
     @State private var newRuleTag: String = ""
     @State private var newRuleTypeOverride: VPNRuleType? = nil
+    @State private var newRuleRouteTarget: VPNRuleTarget = .auto
     @State private var ruleSearchText: String = ""
     @State private var selectedRuleCategory: String = "All"
     @State private var selectedRuleKindFilter: RuleKindFilter = .all
@@ -201,6 +202,16 @@ struct VPNConfigWindowView: View {
                             .padding(.vertical, 2)
                             .background(Capsule().fill(hc.opacity(0.20)))
                             .foregroundStyle(hc)
+                    }
+
+                    if vpnService.liveStatus.secondaryConnected {
+                        Text("+ \(vpnService.liveStatus.secondaryLabel)")
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.purple.opacity(0.24)))
+                            .foregroundStyle(.purple)
+                            .lineLimit(1)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -583,9 +594,29 @@ struct VPNConfigWindowView: View {
             }
             .buttonStyle(.plain)
 
-            // Quick Edit & Copy URI pills
+            // Quick Edit, Copy URI & Secondary VPN (#2) pills
             if srv.proto != .systemVPN {
+                let isSecConnected = vpnService.isSecondaryServerConnected(srv)
+                let showV2Button = vpnService.liveStatus.connected && !isConnected
+
                 HStack(spacing: 5) {
+                    if showV2Button {
+                        Button {
+                            vpnService.toggleSecondaryServer(srv)
+                        } label: {
+                            Text(isSecConnected ? "V2 ON" : "V2")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(isSecConnected ? Color.purple.opacity(0.35) : Color.purple.opacity(0.16)))
+                                .foregroundStyle(.purple)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vpnService.isBusy)
+                        .help(isSecConnected ? "Disconnect as Secondary VPN #2" : "Connect simultaneously as Secondary VPN #2")
+                    }
+
                     Button {
                         isEditingNew = false
                         editingServer = srv
@@ -595,6 +626,7 @@ struct VPNConfigWindowView: View {
                             .foregroundStyle(.white.opacity(0.75))
                             .frame(width: 24, height: 24)
                             .background(Circle().fill(Color.white.opacity(0.09)))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .help("Edit server")
@@ -610,6 +642,7 @@ struct VPNConfigWindowView: View {
                             .foregroundStyle(.white.opacity(0.75))
                             .frame(width: 24, height: 24)
                             .background(Circle().fill(Color.white.opacity(0.09)))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .help("Copy URI")
@@ -902,8 +935,36 @@ struct VPNConfigWindowView: View {
                     TextField("Tag", text: $newRuleTag)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11))
-                        .frame(width: 78)
+                        .frame(width: 64)
                         .onSubmit { submitNewRule() }
+
+                    // Route target selector (Auto / Direct / VPN 1 / VPN 2)
+                    Menu {
+                        ForEach(VPNRuleTarget.allCases) { rt in
+                            Button {
+                                newRuleRouteTarget = rt
+                            } label: {
+                                HStack {
+                                    Text(rt.label)
+                                    if newRuleRouteTarget == rt {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(newRuleRouteTarget.shortLabel)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(newRuleRouteTarget.accentColor.opacity(0.20)))
+                            .foregroundStyle(newRuleRouteTarget.accentColor)
+                            .contentShape(Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Traffic target: \(newRuleRouteTarget.label)")
 
                     Button {
                         submitNewRule()
@@ -1259,6 +1320,35 @@ struct VPNConfigWindowView: View {
 
             Spacer(minLength: 4)
 
+            // Per-rule route target picker (Direct / VPN 1 / VPN 2)
+            let effTarget = rule.resolvedTarget(for: vpnService.store.mode)
+            Menu {
+                ForEach(VPNRuleTarget.allCases) { rt in
+                    Button {
+                        vpnService.updateRuleRouteTarget(rule, target: rt)
+                    } label: {
+                        HStack {
+                            Text(rt.label)
+                            if rule.routeTarget == rt {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Text(effTarget.shortLabel)
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .frame(width: 28)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(effTarget.accentColor.opacity(rule.enabled ? 0.22 : 0.08)))
+                    .foregroundStyle(effTarget.accentColor.opacity(rule.enabled ? 1.0 : 0.45))
+                    .contentShape(Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Route via \(effTarget.label) (click to change)")
+
             Button {
                 editingTagRule = rule
                 editingTagText = rule.tag
@@ -1305,7 +1395,8 @@ struct VPNConfigWindowView: View {
             target: newRuleTarget,
             type: newRuleTypeOverride,
             label: newRuleLabel,
-            tag: newRuleTag
+            tag: newRuleTag,
+            routeTarget: newRuleRouteTarget
         )
         switch result {
         case .added:
@@ -1314,6 +1405,7 @@ struct VPNConfigWindowView: View {
             newRuleLabel = ""
             newRuleTag = ""
             newRuleTypeOverride = nil
+            newRuleRouteTarget = .auto
         case .duplicate(let existing):
             NSSound.beep()
             duplicateRuleAlert = "'\(existing.target)' already exists in \(existing.resolvedCategory) — duplicate not added."
@@ -1844,7 +1936,7 @@ private struct ServerEditorView: View {
                                 .frame(width: 90)
                         }
 
-                        if [.ssh, .socks, .http, .openconnect].contains(server.proto) {
+                        if [.ssh, .socks, .http, .openconnect, .forticlient].contains(server.proto) {
                             darkField("Username", placeholder: "username", text: $server.username)
                         }
 
@@ -1902,6 +1994,16 @@ private struct ServerEditorView: View {
 
                         if server.proto == .openconnect {
                             darkField("Extra Args", placeholder: "--protocol=anyconnect", text: $server.extraArgs)
+                        }
+
+                        if server.proto == .forticlient {
+                            darkField("Realm / Group (optional)", placeholder: "e.g. default or SSLVPN", text: $server.path)
+                            darkField("Server Cert Pin (optional)", placeholder: "pin-sha256:... (for self-signed certs)", text: $server.sni)
+                            darkField("Extra Args (optional)", placeholder: "extra openconnect flags", text: $server.extraArgs)
+                            Text("Powered by OpenConnect (--protocol=fortinet). Supports split-tunnel bypass rules, DNS flush & passwordless helper.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.45))
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     .padding(14)

@@ -11,13 +11,14 @@ enum VPNProtocol: String, CaseIterable, Codable, Identifiable {
     case socks = "SOCKS"
     case http = "HTTP"
     case openconnect = "OPENCONNECT"
+    case forticlient = "FORTICLIENT"
     case systemVPN = "SYSTEM"
 
     var id: String { rawValue }
 
     /// Protocols the user can manually create in the Server Add/Edit screen
     static var editableCases: [VPNProtocol] {
-        [.vless, .vmess, .trojan, .shadowsocks, .ssh, .hysteria2, .socks, .http, .openconnect]
+        [.vless, .vmess, .trojan, .shadowsocks, .ssh, .hysteria2, .socks, .http, .openconnect, .forticlient]
     }
 
     var shortLabel: String {
@@ -31,6 +32,7 @@ enum VPNProtocol: String, CaseIterable, Codable, Identifiable {
         case .socks: return "SOCKS"
         case .http: return "HTTP"
         case .openconnect: return "OC"
+        case .forticlient: return "FORTI"
         case .systemVPN: return "SYS"
         }
     }
@@ -46,19 +48,33 @@ enum VPNProtocol: String, CaseIterable, Codable, Identifiable {
         case .socks: return .teal
         case .http: return .blue
         case .openconnect: return .orange
+        case .forticlient: return Color(red: 0.93, green: 0.30, blue: 0.28)
         case .systemVPN: return .green
         }
     }
 
     var defaultPort: Int {
         switch self {
-        case .vless, .vmess, .trojan, .hysteria2, .openconnect: return 443
+        case .vless, .vmess, .trojan, .hysteria2, .openconnect, .forticlient: return 443
         case .shadowsocks: return 8388
         case .ssh: return 22
         case .socks: return 1080
         case .http: return 8080
         case .systemVPN: return 0
         }
+    }
+
+    var isSingBoxProtocol: Bool {
+        switch self {
+        case .vless, .vmess, .trojan, .shadowsocks, .ssh, .hysteria2, .socks, .http:
+            return true
+        case .openconnect, .forticlient, .systemVPN:
+            return false
+        }
+    }
+
+    var isOpenConnectProtocol: Bool {
+        self == .openconnect || self == .forticlient
     }
 }
 
@@ -327,6 +343,42 @@ enum SingBoxDomainMatcher: Equatable {
     }
 }
 
+enum VPNRuleTarget: String, Codable, CaseIterable, Identifiable {
+    case auto = "auto"           // Follows mode default (Direct in VPN Default; Primary in Direct Default)
+    case direct = "direct"       // Always Direct (ISP)
+    case primary = "primary"     // Always Primary VPN (#1)
+    case secondary = "secondary" // Always Secondary VPN (#2)
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto (Mode Default)"
+        case .direct: return "Direct (Bypass)"
+        case .primary: return "VPN 1 (Primary)"
+        case .secondary: return "VPN 2 (Secondary)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .auto: return "AUTO"
+        case .direct: return "DIR"
+        case .primary: return "V1"
+        case .secondary: return "V2"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .auto: return .white.opacity(0.6)
+        case .direct: return .green
+        case .primary: return .cyan
+        case .secondary: return .purple
+        }
+    }
+}
+
 struct VPNRule: Identifiable, Codable, Equatable {
     var id: String = UUID().uuidString
     var target: String
@@ -334,14 +386,24 @@ struct VPNRule: Identifiable, Codable, Equatable {
     var label: String = ""
     var tag: String = ""
     var enabled: Bool = true
+    var routeTarget: VPNRuleTarget = .auto
 
-    init(id: String = UUID().uuidString, target: String, type: VPNRuleType = .domain, label: String = "", tag: String = "", enabled: Bool = true) {
+    init(
+        id: String = UUID().uuidString,
+        target: String,
+        type: VPNRuleType = .domain,
+        label: String = "",
+        tag: String = "",
+        enabled: Bool = true,
+        routeTarget: VPNRuleTarget = .auto
+    ) {
         self.id = id
         self.target = target
         self.type = type
         self.label = label
         self.tag = tag
         self.enabled = enabled
+        self.routeTarget = routeTarget
     }
 
     init(from decoder: Decoder) throws {
@@ -352,6 +414,15 @@ struct VPNRule: Identifiable, Codable, Equatable {
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
         tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? ""
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        routeTarget = try c.decodeIfPresent(VPNRuleTarget.self, forKey: .routeTarget) ?? .auto
+    }
+
+    /// Resolves `.auto` to the effective outbound target for the current route mode.
+    func resolvedTarget(for mode: VPNRouteMode) -> VPNRuleTarget {
+        if routeTarget == .auto {
+            return mode == .vpnDefault ? .direct : .primary
+        }
+        return routeTarget
     }
 
     /// Returns a subtle human-readable match hint for pattern rules.
@@ -436,6 +507,7 @@ struct VPNStoreData: Codable {
     var bypassRules: [VPNRule] = []
     var vpnRules: [VPNRule] = []
     var selectedServerID: String? = nil
+    var secondaryServerID: String? = nil
     var autoReconnectEnabled: Bool = false
     var healthCheckIntervalSeconds: Int = 20
 
@@ -449,6 +521,7 @@ struct VPNStoreData: Codable {
         bypassRules = try c.decodeIfPresent([VPNRule].self, forKey: .bypassRules) ?? []
         vpnRules = try c.decodeIfPresent([VPNRule].self, forKey: .vpnRules) ?? []
         selectedServerID = try c.decodeIfPresent(String.self, forKey: .selectedServerID)
+        secondaryServerID = try c.decodeIfPresent(String.self, forKey: .secondaryServerID)
         autoReconnectEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReconnectEnabled) ?? false
         healthCheckIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .healthCheckIntervalSeconds) ?? 20
     }

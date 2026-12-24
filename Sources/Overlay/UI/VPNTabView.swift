@@ -46,6 +46,15 @@ struct VPNTabView: View {
                                 .background(Capsule().fill(healthColor.opacity(0.20)))
                                 .foregroundStyle(healthColor)
                         }
+
+                        if vpnService.liveStatus.secondaryConnected {
+                            Text("+ V2")
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.purple.opacity(0.24)))
+                                .foregroundStyle(.purple)
+                        }
                     }
 
                     HStack(spacing: 5) {
@@ -222,11 +231,13 @@ struct VPNTabView: View {
                     VStack(spacing: 5) {
                         ForEach(vpnService.allServers) { srv in
                             let connected = vpnService.isServerConnected(srv)
+                            let secConnected = vpnService.isSecondaryServerConnected(srv)
                             let ping = vpnService.pings[srv.id]
+                            let showV2 = vpnService.liveStatus.connected && !connected && srv.proto != .systemVPN
 
                             HStack(spacing: 8) {
                                 Circle()
-                                    .fill(connected ? Color.green : Color.white.opacity(0.25))
+                                    .fill(connected ? Color.green : (secConnected ? Color.purple : Color.white.opacity(0.25)))
                                     .frame(width: 6, height: 6)
 
                                 Text(srv.proto.shortLabel)
@@ -255,6 +266,22 @@ struct VPNTabView: View {
                                         .foregroundStyle(ms < 0 ? .red : (ms < 250 ? .green : .yellow))
                                 }
 
+                                if showV2 {
+                                    Button {
+                                        vpnService.toggleSecondaryServer(srv)
+                                    } label: {
+                                        Text(secConnected ? "V2 ON" : "V2")
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 4)
+                                            .background(Capsule().fill(secConnected ? Color.purple.opacity(0.36) : Color.purple.opacity(0.18)))
+                                            .foregroundStyle(.purple)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(vpnService.isBusy)
+                                    .help(secConnected ? "Disconnect VPN #2" : "Connect simultaneously as VPN #2")
+                                }
+
                                 Button {
                                     vpnService.toggleServer(srv)
                                 } label: {
@@ -274,7 +301,7 @@ struct VPNTabView: View {
                             .padding(.vertical, 5)
                             .background(
                                 RoundedRectangle(cornerRadius: 8)
-                                    .fill(connected ? Color.green.opacity(0.09) : Color.white.opacity(0.05))
+                                    .fill(connected ? Color.green.opacity(0.09) : (secConnected ? Color.purple.opacity(0.10) : Color.white.opacity(0.05)))
                             )
                         }
                     }

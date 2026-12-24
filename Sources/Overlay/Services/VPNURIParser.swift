@@ -45,6 +45,10 @@ enum VPNURIParser {
             return parseStandardURI(s, proto: .hysteria2)
         case "socks", "socks5":
             return parseStandardURI(s, proto: .socks)
+        case "openconnect":
+            return parseStandardURI(s, proto: .openconnect)
+        case "forticlient", "fortinet":
+            return parseStandardURI(s, proto: .forticlient)
         case "http", "https":
             // Only treat http(s):// as an HTTP proxy if it has no path/query (e.g. http://user:pass@host:8080).
             // URLs with a path or query (e.g. https://host:2096/token/sub) are subscription links, not HTTP proxies.
@@ -239,114 +243,154 @@ enum VPNURIParser {
             return "http://\(auth)\(cfg.address):\(cfg.port)#\(encodedRemarks)"
         case .openconnect:
             return "openconnect://\(cfg.username)@\(cfg.address):\(cfg.port)#\(encodedRemarks)"
+        case .forticlient:
+            return "forticlient://\(cfg.username)@\(cfg.address):\(cfg.port)#\(encodedRemarks)"
         case .systemVPN:
             return cfg.serviceName ?? cfg.displayName
         }
     }
 
-    // MARK: - Standalone sing-box JSON Generator (with built-in Split-Tunnel Rules)
+    // MARK: - Standalone sing-box JSON Generator (Single & Dual Simultaneous VPN Split-Tunnel)
 
     static func buildSingBoxConfig(
         server: VPNServerConfig,
         mode: VPNRouteMode,
         bypassRules: [VPNRule],
-        vpnRules: [VPNRule]
+        vpnRules: [VPNRule],
+        secondaryServer: VPNServerConfig? = nil,
+        primaryBindInterface: String? = nil,
+        secondaryBindInterface: String? = nil
     ) -> [String: Any] {
-        var outbound = buildOutbound(for: server)
-        outbound["tag"] = "proxy"
+        var primaryOutbound: [String: Any]
+        if let bindIface = primaryBindInterface, !bindIface.isEmpty {
+            primaryOutbound = ["type": "direct", "tag": "proxy", "bind_interface": bindIface]
+        } else {
+            primaryOutbound = buildOutbound(for: server)
+            primaryOutbound["tag"] = "proxy"
+        }
 
-        var routeRules: [[String: Any]] = [
-            ["action": "sniff"],
-            ["protocol": "dns", "action": "hijack-dns"],
-            ["port": 53, "action": "hijack-dns"],
-            // Intercept ISP DNS-poisoning sinkhole IPs (10.10.34.34-36) BEFORE `ip_is_private: true`
-            // so stale pre-VPN cached lookups (e.g. youtube.com -> 10.10.34.36) still route via proxy using sniffed SNI.
-            ["ip_cidr": ["10.10.34.34/32", "10.10.34.35/32", "10.10.34.36/32"], "outbound": "proxy"],
-            ["ip_is_private": true, "outbound": "direct"]
-        ]
+        var outbounds: [[String: Any]] = [primaryOutbound]
+        var hasSecondary = false
+        var secondaryIsNoUDP = false
 
-        // Apply user split-tunnel rules directly in sing-box DNS & routing
+        if let bindIface = secondaryBindInterface, !bindIface.isEmpty {
+            outbounds.append(["type": "direct", "tag": "proxy2", "bind_interface": bindIface])
+            hasSecondary = true
+        } else if let sec = secondaryServer, sec.proto.isSingBoxProtocol {
+            var secOut = buildOutbound(for: sec)
+            secOut["tag"] = "proxy2"
+            outbounds.append(secOut)
+            hasSecondary = true
+            secondaryIsNoUDP = (sec.proto == .ssh || sec.proto == .http)
+        }
+        outbounds.append(["type": "direct", "tag": "direct"])
+
+        // Collect enabled rules grouped by their resolved target (direct / primary / secondary)
+        struct RuleBucket {
+            var suffixes: [String] = []
+            var keywords: [String] = []
+            var regexes: [String] = []
+            var cidrs: [String] = []
+        }
+
+        var directBucket = RuleBucket()
+        var primaryBucket = RuleBucket()
+        var secondaryBucket = RuleBucket()
+
         let activeRules = (mode == .vpnDefault ? bypassRules : vpnRules).filter { $0.enabled }
-        let targetOutbound = (mode == .vpnDefault) ? "direct" : "proxy"
-        let targetDNSServer = (mode == .vpnDefault) ? "local" : "remote"
-
-        var domainSuffixes: [String] = []
-        var domainKeywords: [String] = []
-        var domainRegexes: [String] = []
-        var cidrs: [String] = []
-
         for rule in activeRules {
             let t = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { continue }
-            if rule.type == .service || t.lowercased().hasPrefix("service:") {
-                let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
-                let ranges = VPNRuleServices.cachedRanges(for: key)
-                cidrs.append(contentsOf: ranges)
-            } else if rule.type == .ipCidr {
-                cidrs.append(t.contains("/") ? t : "\(t)/32")
-            } else if let matcher = SingBoxDomainMatcher.compile(target: t, type: rule.type) {
-                switch matcher {
-                case .suffix(let s): domainSuffixes.append(s)
-                case .keyword(let kw): domainKeywords.append(kw)
-                case .regex(let rx): domainRegexes.append(rx)
+
+            var resolved = rule.resolvedTarget(for: mode)
+            // If rule targets Secondary VPN but no Secondary VPN is active, safely fall back to Primary
+            if resolved == .secondary && !hasSecondary {
+                resolved = .primary
+            }
+
+            func append(into bucket: inout RuleBucket) {
+                if rule.type == .service || t.lowercased().hasPrefix("service:") {
+                    let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
+                    bucket.cidrs.append(contentsOf: VPNRuleServices.cachedRanges(for: key))
+                } else if rule.type == .ipCidr {
+                    bucket.cidrs.append(t.contains("/") ? t : "\(t)/32")
+                } else if let matcher = SingBoxDomainMatcher.compile(target: t, type: rule.type) {
+                    switch matcher {
+                    case .suffix(let s): bucket.suffixes.append(s)
+                    case .keyword(let kw): bucket.keywords.append(kw)
+                    case .regex(let rx): bucket.regexes.append(rx)
+                    }
                 }
+            }
+
+            switch resolved {
+            case .direct: append(into: &directBucket)
+            case .primary, .auto: append(into: &primaryBucket)
+            case .secondary: append(into: &secondaryBucket)
             }
         }
 
-        let uniqueSuffixes = Array(Set(domainSuffixes)).sorted()
-        let uniqueKeywords = Array(Set(domainKeywords)).sorted()
-        let uniqueRegexes = Array(Set(domainRegexes)).sorted()
-        let uniqueCidrs = Array(Set(cidrs)).sorted()
-
-        // Build matching DNS rules so bypassed domains resolve via local/ISP DNS (critical for .ir / university / split-horizon sites)
         var dnsRules: [[String: Any]] = []
-        if !uniqueSuffixes.isEmpty {
-            dnsRules.append([
-                "domain_suffix": uniqueSuffixes,
-                "server": targetDNSServer
-            ])
-            routeRules.append([
-                "domain_suffix": uniqueSuffixes,
-                "outbound": targetOutbound
-            ])
-        }
-        if !uniqueKeywords.isEmpty {
-            dnsRules.append([
-                "domain_keyword": uniqueKeywords,
-                "server": targetDNSServer
-            ])
-            routeRules.append([
-                "domain_keyword": uniqueKeywords,
-                "outbound": targetOutbound
-            ])
-        }
-        if !uniqueRegexes.isEmpty {
-            dnsRules.append([
-                "domain_regex": uniqueRegexes,
-                "server": targetDNSServer
-            ])
-            routeRules.append([
-                "domain_regex": uniqueRegexes,
-                "outbound": targetOutbound
-            ])
-        }
-        if !uniqueCidrs.isEmpty {
-            routeRules.append([
-                "ip_cidr": uniqueCidrs,
-                "outbound": targetOutbound
-            ])
+        var routeRules: [[String: Any]] = [
+            ["action": "sniff"],
+            ["protocol": "dns", "action": "hijack-dns"],
+            ["port": 53, "action": "hijack-dns"]
+        ]
+
+        func appendRules(from bucket: RuleBucket, outboundTag: String, dnsTag: String) {
+            let uSuffixes = Array(Set(bucket.suffixes)).sorted()
+            let uKeywords = Array(Set(bucket.keywords)).sorted()
+            let uRegexes = Array(Set(bucket.regexes)).sorted()
+            let uCidrs = Array(Set(bucket.cidrs)).sorted()
+
+            if !uSuffixes.isEmpty {
+                dnsRules.append(["domain_suffix": uSuffixes, "server": dnsTag])
+                routeRules.append(["domain_suffix": uSuffixes, "outbound": outboundTag])
+            }
+            if !uKeywords.isEmpty {
+                dnsRules.append(["domain_keyword": uKeywords, "server": dnsTag])
+                routeRules.append(["domain_keyword": uKeywords, "outbound": outboundTag])
+            }
+            if !uRegexes.isEmpty {
+                dnsRules.append(["domain_regex": uRegexes, "server": dnsTag])
+                routeRules.append(["domain_regex": uRegexes, "outbound": outboundTag])
+            }
+            if !uCidrs.isEmpty {
+                routeRules.append(["ip_cidr": uCidrs, "outbound": outboundTag])
+            }
         }
 
-        // Reject QUIC/UDP 443 for protocols that don't carry UDP (like SSH)
-        if server.proto == .ssh || server.proto == .http {
+        // 1. Explicit Secondary & Primary rules go BEFORE `ip_is_private: true` so corporate/internal
+        //    private subnets (e.g. 10.50.0.0/16 via FortiClient/OpenConnect) route through the chosen VPN.
+        if hasSecondary {
+            appendRules(from: secondaryBucket, outboundTag: "proxy2", dnsTag: "remote2")
+        }
+        appendRules(from: primaryBucket, outboundTag: "proxy", dnsTag: "remote")
+
+        // 2. Intercept ISP DNS-poisoning sinkhole IPs (10.10.34.34-36) BEFORE `ip_is_private: true`
+        //    so stale pre-VPN cached lookups (e.g. youtube.com -> 10.10.34.36) still route via proxy using sniffed SNI.
+        routeRules.append(["ip_cidr": ["10.10.34.34/32", "10.10.34.35/32", "10.10.34.36/32"], "outbound": "proxy"])
+        routeRules.append(["ip_is_private": true, "outbound": "direct"])
+
+        // 3. Direct / Bypass rules (domains resolve via local/ISP DNS)
+        appendRules(from: directBucket, outboundTag: "direct", dnsTag: "local")
+
+        // 4. Reject QUIC/UDP 443 when the chosen proxy cannot carry UDP (e.g. SSH / HTTP)
+        let primaryIsNoUDP = (primaryBindInterface == nil) && (server.proto == .ssh || server.proto == .http)
+        if primaryIsNoUDP || secondaryIsNoUDP {
             routeRules.append(["network": "udp", "port": 443, "action": "reject"])
         }
 
+        var dnsServers: [[String: Any]] = [
+            ["tag": "remote", "type": "tcp", "server": "1.1.1.1", "detour": "proxy"]
+        ]
+        if hasSecondary {
+            dnsServers.append(["tag": "remote2", "type": "tcp", "server": "1.1.1.1", "detour": "proxy2"])
+        }
+        dnsServers.append(["tag": "local", "type": "local"])
+
         var dnsConfig: [String: Any] = [
-            "servers": [
-                ["tag": "remote", "type": "tcp", "server": "1.1.1.1", "detour": "proxy"],
-                ["tag": "local", "type": "local"]
-            ],
+            "servers": dnsServers,
             "final": mode == .vpnDefault ? "remote" : "local"
         ]
         if !dnsRules.isEmpty {
@@ -365,10 +409,7 @@ enum VPNURIParser {
                     "strict_route": false
                 ]
             ],
-            "outbounds": [
-                outbound,
-                ["type": "direct", "tag": "direct"]
-            ],
+            "outbounds": outbounds,
             "route": [
                 "auto_detect_interface": true,
                 "default_domain_resolver": ["server": "local"],
@@ -432,7 +473,7 @@ enum VPNURIParser {
             if s.security == "tls" {
                 out["tls"] = ["enabled": true, "server_name": s.sni.isEmpty ? s.address : s.sni, "insecure": s.allowInsecure]
             }
-        case .openconnect, .systemVPN:
+        case .openconnect, .forticlient, .systemVPN:
             out["type"] = "direct"
         }
         return out
