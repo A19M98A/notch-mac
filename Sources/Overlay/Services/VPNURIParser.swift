@@ -285,17 +285,70 @@ enum VPNURIParser {
         }
         outbounds.append(["type": "direct", "tag": "direct"])
 
-        // Collect enabled rules grouped by their resolved target (direct / primary / secondary)
-        struct RuleBucket {
-            var suffixes: [String] = []
-            var keywords: [String] = []
-            var regexes: [String] = []
-            var cidrs: [String] = []
+        // Collect enabled rules with exact specificity so:
+        //  1) More specific domain/CIDR ALWAYS wins (e.g. `vpn.iust.ac.ir -> DIR` beats `*.iust.ac.ir -> V2`,
+        //     and `*.iust.ac.ir -> V2` beats `*.ir -> DIR`, preventing both leaks AND self-routing loops).
+        //  2) On equal specificity, explicit VPN rules win: `V2 (proxy2)` > `V1 (proxy)` > `DIR (direct)`.
+        struct DomainEntry {
+            enum Kind: Int { case suffix = 0, keyword = 1, regex = 2 }
+            let kind: Kind
+            let value: String
+            let specificity: Int
+            let target: VPNRuleTarget
+            var priority: Int {
+                switch target {
+                case .secondary: return 3
+                case .primary, .auto: return 2
+                case .direct: return 1
+                }
+            }
+            var outboundTag: String {
+                switch target {
+                case .secondary: return "proxy2"
+                case .primary, .auto: return "proxy"
+                case .direct: return "direct"
+                }
+            }
+            var dnsTag: String {
+                switch target {
+                case .secondary: return "remote2"
+                case .primary, .auto: return "remote"
+                case .direct: return "local"
+                }
+            }
         }
 
-        var directBucket = RuleBucket()
-        var primaryBucket = RuleBucket()
-        var secondaryBucket = RuleBucket()
+        struct CIDREntry {
+            let cidr: String
+            let prefixLen: Int
+            let target: VPNRuleTarget
+            var priority: Int {
+                switch target {
+                case .secondary: return 3
+                case .primary, .auto: return 2
+                case .direct: return 1
+                }
+            }
+            var outboundTag: String {
+                switch target {
+                case .secondary: return "proxy2"
+                case .primary, .auto: return "proxy"
+                case .direct: return "direct"
+                }
+            }
+        }
+
+        func cidrPrefixLen(_ cidr: String) -> Int {
+            guard let slash = cidr.firstIndex(of: "/"),
+                  let n = Int(cidr[cidr.index(after: slash)...]) else {
+                return 32
+            }
+            return n
+        }
+
+        var domainEntries: [DomainEntry] = []
+        var vpnCIDREntries: [CIDREntry] = []    // Evaluated BEFORE ip_is_private: true
+        var directCIDREntries: [CIDREntry] = [] // Evaluated AFTER ip_is_private: true
 
         let activeRules = (mode == .vpnDefault ? bypassRules : vpnRules).filter { $0.enabled }
         for rule in activeRules {
@@ -308,25 +361,36 @@ enum VPNURIParser {
                 resolved = .primary
             }
 
-            func append(into bucket: inout RuleBucket) {
-                if rule.type == .service || t.lowercased().hasPrefix("service:") {
-                    let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
-                    bucket.cidrs.append(contentsOf: VPNRuleServices.cachedRanges(for: key))
-                } else if rule.type == .ipCidr {
-                    bucket.cidrs.append(t.contains("/") ? t : "\(t)/32")
-                } else if let matcher = SingBoxDomainMatcher.compile(target: t, type: rule.type) {
-                    switch matcher {
-                    case .suffix(let s): bucket.suffixes.append(s)
-                    case .keyword(let kw): bucket.keywords.append(kw)
-                    case .regex(let rx): bucket.regexes.append(rx)
-                    }
+            if rule.type == .service || t.lowercased().hasPrefix("service:") {
+                let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
+                for r in VPNRuleServices.cachedRanges(for: key) {
+                    let entry = CIDREntry(cidr: r, prefixLen: cidrPrefixLen(r), target: resolved)
+                    if resolved == .direct { directCIDREntries.append(entry) } else { vpnCIDREntries.append(entry) }
+                }
+            } else if rule.type == .ipCidr {
+                let norm = t.contains("/") ? t : "\(t)/32"
+                let entry = CIDREntry(cidr: norm, prefixLen: cidrPrefixLen(norm), target: resolved)
+                if resolved == .direct { directCIDREntries.append(entry) } else { vpnCIDREntries.append(entry) }
+            } else if let matcher = SingBoxDomainMatcher.compile(target: t, type: rule.type) {
+                switch matcher {
+                case .suffix(let s):
+                    domainEntries.append(DomainEntry(kind: .suffix, value: s, specificity: s.count, target: resolved))
+                case .keyword(let kw):
+                    domainEntries.append(DomainEntry(kind: .keyword, value: kw, specificity: kw.count, target: resolved))
+                case .regex(let rx):
+                    domainEntries.append(DomainEntry(kind: .regex, value: rx, specificity: rx.count, target: resolved))
                 }
             }
+        }
 
-            switch resolved {
-            case .direct: append(into: &directBucket)
-            case .primary, .auto: append(into: &primaryBucket)
-            case .secondary: append(into: &secondaryBucket)
+        // Deduplicate by (kind, value), keeping the highest-priority target (V2 > V1 > DIR)
+        var bestDomainMap: [String: DomainEntry] = [:]
+        for e in domainEntries {
+            let k = "\(e.kind.rawValue)|\(e.value)"
+            if let existing = bestDomainMap[k] {
+                if e.priority > existing.priority { bestDomainMap[k] = e }
+            } else {
+                bestDomainMap[k] = e
             }
         }
 
@@ -337,43 +401,80 @@ enum VPNURIParser {
             ["port": 53, "action": "hijack-dns"]
         ]
 
-        func appendRules(from bucket: RuleBucket, outboundTag: String, dnsTag: String) {
-            let uSuffixes = Array(Set(bucket.suffixes)).sorted()
-            let uKeywords = Array(Set(bucket.keywords)).sorted()
-            let uRegexes = Array(Set(bucket.regexes)).sorted()
-            let uCidrs = Array(Set(bucket.cidrs)).sorted()
-
-            if !uSuffixes.isEmpty {
-                dnsRules.append(["domain_suffix": uSuffixes, "server": dnsTag])
-                routeRules.append(["domain_suffix": uSuffixes, "outbound": outboundTag])
+        // Group adjacent sorted domain rules sharing (kind, outboundTag, dnsTag) to keep JSON compact & fast
+        func emitDomainKind(_ kind: DomainEntry.Kind, fieldName: String) {
+            let sorted = bestDomainMap.values
+                .filter { $0.kind == kind }
+                .sorted { a, b in
+                    if a.specificity != b.specificity { return a.specificity > b.specificity }
+                    if a.priority != b.priority { return a.priority > b.priority }
+                    return a.value < b.value
+                }
+            var curTarget: VPNRuleTarget? = nil
+            var curValues: [String] = []
+            func flush() {
+                guard let tgt = curTarget, !curValues.isEmpty else { return }
+                let sample = DomainEntry(kind: kind, value: "", specificity: 0, target: tgt)
+                dnsRules.append([fieldName: curValues, "server": sample.dnsTag])
+                routeRules.append([fieldName: curValues, "outbound": sample.outboundTag])
+                curValues.removeAll()
             }
-            if !uKeywords.isEmpty {
-                dnsRules.append(["domain_keyword": uKeywords, "server": dnsTag])
-                routeRules.append(["domain_keyword": uKeywords, "outbound": outboundTag])
+            for e in sorted {
+                if curTarget != e.target {
+                    flush()
+                    curTarget = e.target
+                }
+                curValues.append(e.value)
             }
-            if !uRegexes.isEmpty {
-                dnsRules.append(["domain_regex": uRegexes, "server": dnsTag])
-                routeRules.append(["domain_regex": uRegexes, "outbound": outboundTag])
-            }
-            if !uCidrs.isEmpty {
-                routeRules.append(["ip_cidr": uCidrs, "outbound": outboundTag])
-            }
+            flush()
         }
 
-        // 1. Explicit Secondary & Primary rules go BEFORE `ip_is_private: true` so corporate/internal
-        //    private subnets (e.g. 10.50.0.0/16 via FortiClient/OpenConnect) route through the chosen VPN.
-        if hasSecondary {
-            appendRules(from: secondaryBucket, outboundTag: "proxy2", dnsTag: "remote2")
+        emitDomainKind(.suffix, fieldName: "domain_suffix")
+        emitDomainKind(.regex, fieldName: "domain_regex")
+        emitDomainKind(.keyword, fieldName: "domain_keyword")
+
+        func emitCIDRs(_ list: [CIDREntry]) {
+            var bestMap: [String: CIDREntry] = [:]
+            for e in list {
+                if let ex = bestMap[e.cidr] {
+                    if e.priority > ex.priority { bestMap[e.cidr] = e }
+                } else {
+                    bestMap[e.cidr] = e
+                }
+            }
+            let sorted = bestMap.values.sorted { a, b in
+                if a.prefixLen != b.prefixLen { return a.prefixLen > b.prefixLen }
+                if a.priority != b.priority { return a.priority > b.priority }
+                return a.cidr < b.cidr
+            }
+            var curTarget: VPNRuleTarget? = nil
+            var curValues: [String] = []
+            func flush() {
+                guard let tgt = curTarget, !curValues.isEmpty else { return }
+                let outTag = tgt == .secondary ? "proxy2" : (tgt == .direct ? "direct" : "proxy")
+                routeRules.append(["ip_cidr": curValues, "outbound": outTag])
+                curValues.removeAll()
+            }
+            for e in sorted {
+                if curTarget != e.target {
+                    flush()
+                    curTarget = e.target
+                }
+                curValues.append(e.cidr)
+            }
+            flush()
         }
-        appendRules(from: primaryBucket, outboundTag: "proxy", dnsTag: "remote")
+
+        // 1. Explicit VPN 2 / VPN 1 CIDRs go BEFORE `ip_is_private: true` so corporate subnets route via VPN
+        emitCIDRs(vpnCIDREntries)
 
         // 2. Intercept ISP DNS-poisoning sinkhole IPs (10.10.34.34-36) BEFORE `ip_is_private: true`
         //    so stale pre-VPN cached lookups (e.g. youtube.com -> 10.10.34.36) still route via proxy using sniffed SNI.
         routeRules.append(["ip_cidr": ["10.10.34.34/32", "10.10.34.35/32", "10.10.34.36/32"], "outbound": "proxy"])
         routeRules.append(["ip_is_private": true, "outbound": "direct"])
 
-        // 3. Direct / Bypass rules (domains resolve via local/ISP DNS)
-        appendRules(from: directBucket, outboundTag: "direct", dnsTag: "local")
+        // 3. Direct / Bypass CIDRs (more-specific /32 before /24 etc.)
+        emitCIDRs(directCIDREntries)
 
         // 4. Reject QUIC/UDP 443 when the chosen proxy cannot carry UDP (e.g. SSH / HTTP)
         let primaryIsNoUDP = (primaryBindInterface == nil) && (server.proto == .ssh || server.proto == .http)

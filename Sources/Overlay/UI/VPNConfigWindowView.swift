@@ -32,6 +32,33 @@ private enum RuleKindFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum RuleRouteFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case direct = "Bypass"
+    case primary = "VPN 1"
+    case secondary = "VPN 2"
+
+    var id: String { rawValue }
+
+    var target: VPNRuleTarget? {
+        switch self {
+        case .all: return nil
+        case .direct: return .direct
+        case .primary: return .primary
+        case .secondary: return .secondary
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .all: return .white
+        case .direct: return .green
+        case .primary: return .cyan
+        case .secondary: return .purple
+        }
+    }
+}
+
 struct VPNConfigWindowView: View {
     @EnvironmentObject var vpnService: VPNService
     @State private var activeTab: VPNManagerTab = .configs
@@ -55,8 +82,10 @@ struct VPNConfigWindowView: View {
     @State private var ruleSearchText: String = ""
     @State private var selectedRuleCategory: String = "All"
     @State private var selectedRuleKindFilter: RuleKindFilter = .all
+    @State private var selectedRuleRouteFilter: RuleRouteFilter = .all
     @State private var collapsedRuleCategories: Set<String> = []
     @State private var duplicateRuleAlert: String? = nil
+    @State private var duplicateExistingRule: VPNRule? = nil
     @State private var editingTagRule: VPNRule? = nil
     @State private var editingTagText: String = ""
     @State private var showSDRSheet: Bool = false
@@ -698,10 +727,53 @@ struct VPNConfigWindowView: View {
         return [("All", rules.count)] + sorted.map { ($0, counts[$0] ?? 0) }
     }
 
+    private var effectiveNewRuleTarget: VPNRuleTarget {
+        if newRuleRouteTarget == .auto {
+            return vpnService.store.mode == .vpnDefault ? .direct : .primary
+        }
+        return newRuleRouteTarget
+    }
+
+    private func routeFilterCount(_ filter: RuleRouteFilter) -> Int {
+        let rules = vpnService.activeRules
+        guard let target = filter.target else { return rules.count }
+        let mode = vpnService.store.mode
+        return rules.filter { $0.resolvedTarget(for: mode) == target }.count
+    }
+
+    /// Returns a broader enabled Bypass domain suffix (e.g. `*.ir`) overridden by a more-specific V2/V1 rule.
+    private func overriddenBypassTarget(for rule: VPNRule, in allRules: [VPNRule]) -> String? {
+        guard rule.enabled else { return nil }
+        let mode = vpnService.store.mode
+        let target = rule.resolvedTarget(for: mode)
+        guard target == .secondary || target == .primary else { return nil }
+        guard case .suffix(let sub) = SingBoxDomainMatcher.compile(target: rule.target, type: rule.type) else {
+            return nil
+        }
+        var bestMatch: String? = nil
+        for other in allRules where other.id != rule.id && other.enabled {
+            guard other.resolvedTarget(for: mode) == .direct else { continue }
+            guard case .suffix(let base) = SingBoxDomainMatcher.compile(target: other.target, type: other.type) else {
+                continue
+            }
+            if sub.count > base.count && sub.hasSuffix(".\(base)") {
+                if bestMatch == nil || base.count > (bestMatch?.count ?? 0) {
+                    bestMatch = base
+                }
+            }
+        }
+        return bestMatch.map { "*.\($0)" }
+    }
+
     private var filteredRules: [VPNRule] {
         let q = ruleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mode = vpnService.store.mode
         return vpnService.activeRules.filter { rule in
             if selectedRuleCategory != "All" && rule.resolvedCategory != selectedRuleCategory {
+                return false
+            }
+            if let routeTarget = selectedRuleRouteFilter.target,
+               rule.resolvedTarget(for: mode) != routeTarget {
                 return false
             }
             switch selectedRuleKindFilter {
@@ -714,7 +786,7 @@ struct VPNConfigWindowView: View {
             case .disabled: if rule.enabled { return false }
             }
             if !q.isEmpty {
-                let hay = "\(rule.target) \(rule.label) \(rule.resolvedCategory) \(rule.type.label)".lowercased()
+                let hay = "\(rule.target) \(rule.label) \(rule.resolvedCategory) \(rule.type.label) \(rule.resolvedTarget(for: mode).label)".lowercased()
                 if !hay.contains(q) { return false }
             }
             return true
@@ -738,9 +810,13 @@ struct VPNConfigWindowView: View {
     private var rulesManagerView: some View {
         let allRules = vpnService.activeRules
         let visibleRules = filteredRules
-        let shouldGroup = selectedRuleCategory == "All" && ruleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let shouldGroup = selectedRuleCategory == "All"
+            && selectedRuleRouteFilter == .all
+            && ruleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let secondaryCount = routeFilterCount(.secondary)
+        let secondaryActive = vpnService.liveStatus.secondaryConnected
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 9) {
             // 1. Top Bar: Mode Switcher + Presets Menu + Apply/Refresh + Bulk Menu
             HStack(spacing: 7) {
                 Picker("", selection: Binding(
@@ -748,7 +824,10 @@ struct VPNConfigWindowView: View {
                     set: {
                         vpnService.setMode($0)
                         selectedRuleCategory = "All"
+                        selectedRuleRouteFilter = .all
+                        newRuleRouteTarget = .auto
                         duplicateRuleAlert = nil
+                        duplicateExistingRule = nil
                     }
                 )) {
                     ForEach(VPNRouteMode.allCases) { m in
@@ -892,6 +971,78 @@ struct VPNConfigWindowView: View {
             }
             .padding(.horizontal, 18)
 
+            // 1b. Route Overview & Priority Strip
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    ForEach(RuleRouteFilter.allCases) { filter in
+                        let count = routeFilterCount(filter)
+                        let selected = selectedRuleRouteFilter == filter
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                selectedRuleRouteFilter = filter
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if filter != .all {
+                                    Circle()
+                                        .fill(filter.accentColor.opacity(selected || count > 0 ? 0.95 : 0.35))
+                                        .frame(width: 5.5, height: 5.5)
+                                }
+                                Text(filter.rawValue)
+                                    .font(.system(size: 10, weight: selected ? .bold : .semibold))
+                                Text("\(count)")
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(selected ? filter.accentColor.opacity(0.95) : .white.opacity(0.45))
+                            }
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule().fill(selected ? filter.accentColor.opacity(0.20) : Color.white.opacity(0.055))
+                            )
+                            .overlay(
+                                Capsule().stroke(selected ? filter.accentColor.opacity(0.50) : Color.clear, lineWidth: 1)
+                            )
+                            .foregroundStyle(selected ? (filter == .all ? .white : filter.accentColor) : .white.opacity(0.75))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if secondaryActive {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.purple)
+                                .frame(width: 5, height: 5)
+                            Text("V2: \(vpnService.liveStatus.secondaryLabel)")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.purple.opacity(0.9))
+                                .lineLimit(1)
+                        }
+                    } else if secondaryCount > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 9))
+                            Text("V2 offline → V1")
+                                .font(.system(size: 9, weight: .medium))
+                        }
+                        .foregroundStyle(.orange.opacity(0.85))
+                        .help("No Secondary VPN connected. Rules targeting VPN 2 will safely route via VPN 1 until VPN 2 connects.")
+                    }
+                }
+
+                Text(
+                    vpnService.store.mode == .vpnDefault
+                        ? "Default: All → VPN 1 · Most-specific rule wins (e.g. *.iust.ac.ir → V2 overrides *.ir → DIR)"
+                        : "Default: All → Direct · Most-specific rule wins (V2 > V1 > DIR on equal specificity)"
+                )
+                .font(.system(size: 9.5))
+                .foregroundStyle(.white.opacity(0.45))
+                .padding(.horizontal, 2)
+            }
+            .padding(.horizontal, 18)
+
             // 2. Unified Smart Add Rule Card
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -925,7 +1076,10 @@ struct VPNConfigWindowView: View {
                         .font(.system(size: 11.5))
                         .onSubmit { submitNewRule() }
                         .onChange(of: newRuleTarget) { _ in
-                            if duplicateRuleAlert != nil { duplicateRuleAlert = nil }
+                            if duplicateRuleAlert != nil {
+                                duplicateRuleAlert = nil
+                                duplicateExistingRule = nil
+                            }
                         }
 
                     Divider()
@@ -935,36 +1089,8 @@ struct VPNConfigWindowView: View {
                     TextField("Tag", text: $newRuleTag)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11))
-                        .frame(width: 64)
+                        .frame(width: 68)
                         .onSubmit { submitNewRule() }
-
-                    // Route target selector (Auto / Direct / VPN 1 / VPN 2)
-                    Menu {
-                        ForEach(VPNRuleTarget.allCases) { rt in
-                            Button {
-                                newRuleRouteTarget = rt
-                            } label: {
-                                HStack {
-                                    Text(rt.label)
-                                    if newRuleRouteTarget == rt {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Text(newRuleRouteTarget.shortLabel)
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(newRuleRouteTarget.accentColor.opacity(0.20)))
-                            .foregroundStyle(newRuleRouteTarget.accentColor)
-                            .contentShape(Capsule())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Traffic target: \(newRuleRouteTarget.label)")
 
                     Button {
                         submitNewRule()
@@ -972,23 +1098,78 @@ struct VPNConfigWindowView: View {
                         Image(systemName: "plus")
                             .font(.system(size: 11, weight: .bold))
                             .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.cyan.opacity(newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty ? 0.12 : 0.30)))
-                            .foregroundStyle(.cyan)
+                            .background(Circle().fill(effectiveNewRuleTarget.accentColor.opacity(newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty ? 0.14 : 0.30)))
+                            .foregroundStyle(effectiveNewRuleTarget.accentColor)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .help("Add rule (Return)")
+                    .help("Add rule via \(effectiveNewRuleTarget.label) (Return)")
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.50)))
                 .overlay(
                     RoundedRectangle(cornerRadius: 11).stroke(
-                        duplicateRuleAlert != nil ? Color.orange.opacity(0.75) : Color.white.opacity(0.11),
+                        duplicateRuleAlert != nil ? Color.orange.opacity(0.75) : effectiveNewRuleTarget == .secondary ? Color.purple.opacity(0.45) : Color.white.opacity(0.11),
                         lineWidth: 1
                     )
                 )
+
+                // Visible 1-click destination bar
+                HStack(spacing: 6) {
+                    Text("Route via:")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.48))
+
+                    ForEach([VPNRuleTarget.direct, VPNRuleTarget.primary, VPNRuleTarget.secondary]) { rt in
+                        let isSelected = effectiveNewRuleTarget == rt
+                        let label: String = {
+                            switch rt {
+                            case .direct: return "Bypass (DIR)"
+                            case .primary: return "VPN 1 (V1)"
+                            case .secondary: return "VPN 2 (V2)"
+                            case .auto: return "Auto"
+                            }
+                        }()
+                        Button {
+                            let modeDefault: VPNRuleTarget = vpnService.store.mode == .vpnDefault ? .direct : .primary
+                            newRuleRouteTarget = (rt == modeDefault) ? .auto : rt
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(rt.accentColor.opacity(isSelected ? 1.0 : 0.4))
+                                    .frame(width: 5, height: 5)
+                                Text(label)
+                                    .font(.system(size: 9.5, weight: isSelected ? .bold : .medium))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(rt.accentColor.opacity(isSelected ? 0.24 : 0.06)))
+                            .overlay(
+                                Capsule().stroke(rt.accentColor.opacity(isSelected ? 0.60 : 0.14), lineWidth: 1)
+                            )
+                            .foregroundStyle(isSelected ? rt.accentColor : .white.opacity(0.65))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if effectiveNewRuleTarget == .secondary && !secondaryActive {
+                        Text("Connect V2 to activate")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.orange.opacity(0.8))
+                            .lineLimit(1)
+                    } else if effectiveNewRuleTarget == .secondary {
+                        Text("Overrides Bypass")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.purple.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 3)
 
                 if let dupMsg = duplicateRuleAlert {
                     HStack(spacing: 6) {
@@ -996,13 +1177,35 @@ struct VPNConfigWindowView: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.orange)
                         Text(dupMsg)
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.orange)
+                            .lineLimit(1)
                         Spacer()
-                        Button("Dismiss") { duplicateRuleAlert = nil }
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.6))
+                        if let existing = duplicateExistingRule,
+                           existing.resolvedTarget(for: vpnService.store.mode) != effectiveNewRuleTarget {
+                            let targetToApply = effectiveNewRuleTarget
+                            Button("Route to \(targetToApply.shortLabel)") {
+                                vpnService.updateRuleRouteTarget(existing, target: targetToApply)
+                                duplicateRuleAlert = nil
+                                duplicateExistingRule = nil
+                                newRuleTarget = ""
+                                newRuleTag = ""
+                                newRuleTypeOverride = nil
+                            }
+                            .font(.system(size: 9.5, weight: .bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(targetToApply.accentColor.opacity(0.24)))
+                            .foregroundStyle(targetToApply.accentColor)
                             .buttonStyle(.plain)
+                        }
+                        Button("Dismiss") {
+                            duplicateRuleAlert = nil
+                            duplicateExistingRule = nil
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -1017,11 +1220,6 @@ struct VPNConfigWindowView: View {
                             .foregroundStyle(.purple.opacity(0.92))
                     }
                     .padding(.horizontal, 4)
-                } else {
-                    Text("Tip: iust.ac.ir (domain + subdomains) · *.ir or *iust* (pattern) · 10.0.0.0/8 (CIDR)")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.white.opacity(0.36))
-                        .padding(.horizontal, 4)
                 }
             }
             .padding(.horizontal, 18)
@@ -1144,6 +1342,7 @@ struct VPNConfigWindowView: View {
                     Button("Clear Filters") {
                         selectedRuleCategory = "All"
                         selectedRuleKindFilter = .all
+                        selectedRuleRouteFilter = .all
                         ruleSearchText = ""
                     }
                     .font(.system(size: 10.5, weight: .bold))
@@ -1273,6 +1472,10 @@ struct VPNConfigWindowView: View {
 
     private func compactRuleRow(_ rule: VPNRule, showCategoryPill: Bool) -> some View {
         let resolvedIPs = vpnService.resolvedIPsByRuleID[rule.id] ?? []
+        let effTarget = rule.resolvedTarget(for: vpnService.store.mode)
+        let overriddenBypass = overriddenBypassTarget(for: rule, in: vpnService.activeRules)
+        let isExplicitV2 = rule.enabled && effTarget == .secondary
+        let isExplicitV1Override = rule.enabled && effTarget == .primary && vpnService.store.mode == .vpnDefault
 
         return HStack(spacing: 8) {
             Text(rule.type.shortLabel)
@@ -1288,6 +1491,16 @@ struct VPNConfigWindowView: View {
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(rule.enabled ? .white : .white.opacity(0.38))
                         .lineLimit(1)
+
+                    if let overriddenBypass {
+                        Text("Overrides \(overriddenBypass)")
+                            .font(.system(size: 8, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(effTarget.accentColor.opacity(0.20)))
+                            .foregroundStyle(effTarget.accentColor)
+                            .help("More specific than \(overriddenBypass), so it routes via \(effTarget.label) instead of Bypass.")
+                    }
 
                     if showCategoryPill {
                         Text(rule.resolvedCategory)
@@ -1321,7 +1534,6 @@ struct VPNConfigWindowView: View {
             Spacer(minLength: 4)
 
             // Per-rule route target picker (Direct / VPN 1 / VPN 2)
-            let effTarget = rule.resolvedTarget(for: vpnService.store.mode)
             Menu {
                 ForEach(VPNRuleTarget.allCases) { rt in
                     Button {
@@ -1338,9 +1550,12 @@ struct VPNConfigWindowView: View {
             } label: {
                 Text(effTarget.shortLabel)
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .frame(width: 28)
+                    .frame(width: 30)
                     .padding(.vertical, 2.5)
                     .background(Capsule().fill(effTarget.accentColor.opacity(rule.enabled ? 0.22 : 0.08)))
+                    .overlay(
+                        Capsule().stroke(isExplicitV2 ? Color.purple.opacity(0.5) : (isExplicitV1Override ? Color.cyan.opacity(0.4) : Color.clear), lineWidth: 0.8)
+                    )
                     .foregroundStyle(effTarget.accentColor.opacity(rule.enabled ? 1.0 : 0.45))
                     .contentShape(Capsule())
             }
@@ -1386,7 +1601,20 @@ struct VPNConfigWindowView: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 9)
-                .fill(Color.white.opacity(rule.enabled ? 0.045 : 0.02))
+                .fill(
+                    isExplicitV2
+                        ? Color.purple.opacity(0.065)
+                        : (isExplicitV1Override ? Color.cyan.opacity(0.05) : Color.white.opacity(rule.enabled ? 0.045 : 0.02))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(
+                    isExplicitV2
+                        ? Color.purple.opacity(0.28)
+                        : (isExplicitV1Override ? Color.cyan.opacity(0.22) : Color.clear),
+                    lineWidth: 1
+                )
         )
     }
 
@@ -1401,14 +1629,16 @@ struct VPNConfigWindowView: View {
         switch result {
         case .added:
             duplicateRuleAlert = nil
+            duplicateExistingRule = nil
             newRuleTarget = ""
             newRuleLabel = ""
             newRuleTag = ""
             newRuleTypeOverride = nil
-            newRuleRouteTarget = .auto
         case .duplicate(let existing):
             NSSound.beep()
-            duplicateRuleAlert = "'\(existing.target)' already exists in \(existing.resolvedCategory) — duplicate not added."
+            duplicateExistingRule = existing
+            let existingRoute = existing.resolvedTarget(for: vpnService.store.mode).shortLabel
+            duplicateRuleAlert = "'\(existing.target)' already exists (\(existingRoute) · \(existing.resolvedCategory))."
         case .invalid:
             break
         }
