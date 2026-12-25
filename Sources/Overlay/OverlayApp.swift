@@ -6,11 +6,15 @@ import Carbon
 @main
 struct OverlayMain {
     static func main() {
+        #if STANDALONE_VPN
+        VPNStandaloneMain.main()
+        #else
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = AppDelegate()
         app.delegate = delegate
         app.run()
+        #endif
     }
 }
 
@@ -62,6 +66,7 @@ final class DockActivationManager {
     }
 
     @objc private func handleWindowWillClose(_ notification: Notification) {
+        #if !STANDALONE_VPN
         let closingWindow = notification.object as? NSWindow
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -72,6 +77,7 @@ final class DockActivationManager {
                 NSApp.setActivationPolicy(.accessory)
             }
         }
+        #endif
     }
 }
 
