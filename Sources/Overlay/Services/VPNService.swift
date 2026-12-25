@@ -411,24 +411,33 @@ esac
         }
         // Migrate any legacy rules tagged `routeTarget == .secondary` out of Primary lists
         // into the dedicated mode-independent `secondaryRules` list.
+        // Avoid passing `&decoded.*` inout while mutating `decoded.secondaryRules` (Swift exclusivity).
         var migrated = false
-        var existingSecKeys = Set(decoded.secondaryRules.map { Self.normalizeRuleTarget($0.target).lowercased() })
-        func migrateSecondary(from list: inout [VPNRule]) {
-            list.removeAll { rule in
-                guard rule.routeTarget == .secondary else { return false }
-                let key = Self.normalizeRuleTarget(rule.target).lowercased()
-                if !existingSecKeys.contains(key) {
-                    var copy = rule
-                    copy.routeTarget = .secondary
-                    decoded.secondaryRules.append(copy)
-                    existingSecKeys.insert(key)
+        var migratedSecondary = decoded.secondaryRules
+        var existingSecKeys = Set(migratedSecondary.map { Self.normalizeRuleTarget($0.target).lowercased() })
+
+        func extractSecondary(from list: [VPNRule]) -> [VPNRule] {
+            var kept: [VPNRule] = []
+            for rule in list {
+                if rule.routeTarget == .secondary {
+                    let key = Self.normalizeRuleTarget(rule.target).lowercased()
+                    if !existingSecKeys.contains(key) {
+                        var copy = rule
+                        copy.routeTarget = .secondary
+                        migratedSecondary.append(copy)
+                        existingSecKeys.insert(key)
+                    }
+                    migrated = true
+                } else {
+                    kept.append(rule)
                 }
-                migrated = true
-                return true
             }
+            return kept
         }
-        migrateSecondary(from: &decoded.bypassRules)
-        migrateSecondary(from: &decoded.vpnRules)
+
+        decoded.bypassRules = extractSecondary(from: decoded.bypassRules)
+        decoded.vpnRules = extractSecondary(from: decoded.vpnRules)
+        decoded.secondaryRules = migratedSecondary
         self.store = decoded
         if migrated {
             saveStore()

@@ -77,6 +77,7 @@ struct VPNConfigWindowView: View {
     @State private var duplicateExistingRule: VPNRule? = nil
     @State private var editingTagRule: VPNRule? = nil
     @State private var editingTagText: String = ""
+    @FocusState private var isRuleInputFocused: Bool
     @State private var showSDRSheet: Bool = false
     @State private var sdrPops: [SDRPop] = []
     @State private var isLoadingSDR: Bool = false
@@ -785,52 +786,30 @@ struct VPNConfigWindowView: View {
     }
 
     private var rulesManagerView: some View {
-        let isSecondaryScope = selectedRuleScope == .secondary
-        let allRules = currentScopeRules
-        let visibleRules = filteredRules
-        let shouldGroup = !isSecondaryScope
+        let isSecondaryScope: Bool = selectedRuleScope == .secondary
+        let allRules: [VPNRule] = currentScopeRules
+        let visibleRules: [VPNRule] = filteredRules
+        let shouldGroup: Bool = !isSecondaryScope
             && selectedRuleCategory == "All"
             && ruleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let secondaryCount = vpnService.store.secondaryRules.count
-        let secondaryActive = vpnService.liveStatus.secondaryConnected
+        let secondaryCount: Int = vpnService.store.secondaryRules.count
+        let secondaryActive: Bool = vpnService.liveStatus.secondaryConnected
+        let needsApply: Bool = vpnService.hasPendingRuleChanges && vpnService.liveStatus.connected
 
-        return VStack(alignment: .leading, spacing: 9) {
-            // 1. Top Scope Bar: [VPN 1 Rules] [VPN 2 URLs] + Apply Live + Bulk Menu
-            HStack(spacing: 7) {
-                HStack(spacing: 5) {
+        return VStack(alignment: .leading, spacing: 10) {
+            // 1. Top Scope Bar: [VPN 1 Rules] [VPN 2 URLs] + Live Apply + Overflow Menu
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     ruleScopeButton(.primary, count: vpnService.activeRules.count)
                     ruleScopeButton(.secondary, count: secondaryCount)
                 }
+                .padding(3)
+                .background(Capsule().fill(Color.white.opacity(0.05)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.07), lineWidth: 1))
 
                 Spacer(minLength: 4)
 
-                // Live Apply / Refresh Button
-                let needsApply = vpnService.hasPendingRuleChanges && vpnService.liveStatus.connected
-                let applyBg: Color = needsApply
-                    ? Color.orange.opacity(0.28)
-                    : Color.green.opacity(vpnService.isRefreshingBypass ? 0.14 : 0.20)
-                let applyStroke: Color = needsApply ? Color.orange.opacity(0.65) : Color.clear
-                let applyFg: Color = needsApply ? .orange : .green
-
-                Button {
-                    vpnService.refreshBypassAndIPs()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: needsApply ? "bolt.fill" : "arrow.clockwise")
-                            .font(.system(size: 10, weight: .bold))
-                        Text(vpnService.isRefreshingBypass ? "Applying…" : (needsApply ? "Apply Live" : "Refresh"))
-                            .font(.system(size: 10.5, weight: .bold))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5.5)
-                    .background(Capsule().fill(applyBg))
-                    .overlay(Capsule().stroke(applyStroke, lineWidth: 1))
-                    .foregroundStyle(applyFg)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(vpnService.isRefreshingBypass)
-                .help("Flush DNS, refresh domain IPs & reload live VPN rules")
+                applyLivePill(needsApply: needsApply)
 
                 Menu {
                     Button("Enable Visible (\(visibleRules.count))") {
@@ -880,406 +859,567 @@ struct VPNConfigWindowView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 14, weight: .semibold))
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.white.opacity(0.75))
                         .frame(width: 26, height: 26)
+                        .background(Circle().fill(Color.white.opacity(0.07)))
+                        .overlay(Circle().stroke(Color.white.opacity(0.07), lineWidth: 1))
                         .contentShape(Circle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
+                .help("Bulk actions & JSON backup")
             }
             .padding(.horizontal, 18)
 
-            // 1b. Scope-Specific Subheader
+            // 2. Unified Traffic Flow Card
             if isSecondaryScope {
-                secondaryScopeHeader(secondaryActive: secondaryActive, secondaryCount: secondaryCount)
+                secondaryTrafficFlowCard(secondaryActive: secondaryActive, secondaryCount: secondaryCount)
             } else {
-                primaryScopeHeader()
+                primaryTrafficFlowCard(primaryRuleCount: vpnService.activeRules.filter(\.enabled).count)
             }
 
-            // 2. Clean Smart Add Card (no confusing Direct/VPN dropdowns)
-            let addAccent: Color = isSecondaryScope ? .purple : .cyan
-            let addCardStroke: Color = duplicateRuleAlert != nil
-                ? Color.orange.opacity(0.75)
-                : (isSecondaryScope ? Color.purple.opacity(0.42) : Color.white.opacity(0.11))
-            let addInputEmpty = newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty
-            let addPlaceholder: String = isSecondaryScope
-                ? "Add URL, pattern (*.iust.ac.ir), or IP for VPN 2"
-                : (vpnService.store.mode == .vpnDefault
-                    ? "Domain, pattern (*.ir), or IP to bypass VPN 1"
-                    : "Domain, pattern (*.ir), or IP to route via VPN 1")
+            // 3. Focused Smart Add Bar
+            smartAddRuleBar(isSecondaryScope: isSecondaryScope)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Menu {
-                        Button("Auto-detect") { newRuleTypeOverride = nil }
-                        Divider()
-                        ForEach(VPNRuleType.allCases) { t in
-                            Button(t.label) { newRuleTypeOverride = t }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(effectiveNewRuleType.shortLabel)
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 7, weight: .bold))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(effectiveNewRuleType.accentColor.opacity(0.22)))
-                        .foregroundStyle(effectiveNewRuleType.accentColor)
-                        .contentShape(Capsule())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help(newRuleTypeOverride == nil ? "Auto-detected rule type (click to override)" : "Manual rule type override")
-
-                    TextField(addPlaceholder, text: $newRuleTarget)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .onSubmit { submitNewRule() }
-                        .onChange(of: newRuleTarget) { _ in
-                            if duplicateRuleAlert != nil {
-                                duplicateRuleAlert = nil
-                                duplicateExistingRule = nil
-                            }
-                        }
-
-                    Divider()
-                        .frame(height: 14)
-                        .overlay(Color.white.opacity(0.12))
-
-                    TextField("Tag", text: $newRuleTag)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11))
-                        .frame(width: 68)
-                        .onSubmit { submitNewRule() }
-
-                    Button {
-                        submitNewRule()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .bold))
-                            .frame(width: 24, height: 24)
-                            .background(Circle().fill(addAccent.opacity(addInputEmpty ? 0.14 : 0.30)))
-                            .foregroundStyle(addAccent)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(addInputEmpty)
-                    .help(isSecondaryScope ? "Add URL to VPN 2 (Return)" : "Add rule to VPN 1 (Return)")
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.50)))
-                .overlay(RoundedRectangle(cornerRadius: 11).stroke(addCardStroke, lineWidth: 1))
-
-                if let dupMsg = duplicateRuleAlert {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.orange)
-                        Text(dupMsg)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.orange)
-                            .lineLimit(1)
-                        Spacer()
-                        Button("Dismiss") {
-                            duplicateRuleAlert = nil
-                            duplicateExistingRule = nil
-                        }
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.6))
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.14)))
-                } else if let preview = livePatternPreview {
-                    HStack(spacing: 5) {
-                        Image(systemName: "wand.and.stars")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.purple)
-                        Text(preview)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.purple.opacity(0.92))
-                    }
-                    .padding(.horizontal, 4)
-                }
+            // 4. Compact Filter Toolbar (only shown when rules exist)
+            if !allRules.isEmpty {
+                ruleFilterToolbar(allCount: allRules.count)
             }
-            .padding(.horizontal, 18)
 
-            // 3. Search + Kind Filter + Category Chips
-            VStack(spacing: 7) {
-                HStack(spacing: 7) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.4))
-                        TextField("Search \(allRules.count) rules…", text: $ruleSearchText)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11))
-                        if !ruleSearchText.isEmpty {
-                            Button {
-                                ruleSearchText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.white.opacity(0.45))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
-
-                    Menu {
-                        ForEach(RuleKindFilter.allCases) { f in
-                            Button {
-                                selectedRuleKindFilter = f
-                            } label: {
-                                HStack {
-                                    Text(f.rawValue)
-                                    if selectedRuleKindFilter == f {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "line.3.horizontal.decrease.circle")
-                                .font(.system(size: 10.5))
-                            Text(selectedRuleKindFilter.rawValue)
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 7.5, weight: .bold))
-                                .opacity(0.7)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(selectedRuleKindFilter == .all ? Color.white.opacity(0.06) : Color.cyan.opacity(0.20))
-                        )
-                        .foregroundStyle(selectedRuleKindFilter == .all ? .white.opacity(0.75) : .cyan)
-                        .contentShape(RoundedRectangle(cornerRadius: 8))
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                }
-
-                // Category Filter Pills
-                if ruleCategories.count > 1 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            ForEach(ruleCategories, id: \.name) { cat in
-                                let selected = selectedRuleCategory == cat.name
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        selectedRuleCategory = cat.name
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(cat.name)
-                                            .font(.system(size: 10, weight: selected ? .bold : .medium))
-                                        Text("\(cat.count)")
-                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(selected ? .cyan.opacity(0.9) : .white.opacity(0.45))
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(Capsule().fill(selected ? Color.cyan.opacity(0.22) : Color.white.opacity(0.06)))
-                                    .foregroundStyle(selected ? .cyan : .white.opacity(0.75))
-                                    .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 18)
-
-            // 4. Rules List (Grouped Collapsible or Flat Filtered)
+            // 5. Rules List / Empty States
             if allRules.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.white.opacity(0.25))
-                    Text(
-                        isSecondaryScope
-                            ? "No VPN 2 URLs yet"
-                            : (vpnService.store.mode == .vpnDefault ? "No bypass rules yet" : "No VPN 1 rules yet")
-                    )
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
-                    Text(
-                        isSecondaryScope
-                            ? "Add domains (iust.ac.ir), patterns (*.iust.ac.ir), or IPs to always route through VPN 2."
-                            : "Add domains (colab.iust.ac.ir), patterns (*.ir, *iust*), IP/CIDRs, or pick a Preset above."
-                    )
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.white.opacity(0.38))
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 28)
+                rulesEmptyState(isSecondaryScope: isSecondaryScope)
             } else if visibleRules.isEmpty {
-                VStack(spacing: 6) {
+                VStack(spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.white.opacity(0.05))
+                            .frame(width: 38, height: 38)
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.4))
+                    }
                     Text("No matching rules")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.72))
+                    Text("Try a different search term or reset your active filters.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.4))
                     Button("Clear Filters") {
-                        selectedRuleCategory = "All"
-                        selectedRuleKindFilter = .all
-                        ruleSearchText = ""
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            selectedRuleCategory = "All"
+                            selectedRuleKindFilter = .all
+                            ruleSearchText = ""
+                        }
                     }
                     .font(.system(size: 10.5, weight: .bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.cyan.opacity(0.18)))
                     .foregroundStyle(.cyan)
                     .buttonStyle(.plain)
+                    .padding(.top, 2)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 8) {
+                    LazyVStack(spacing: shouldGroup ? 10 : 5) {
                         if shouldGroup {
                             ForEach(groupedFilteredRules, id: \.category) { group in
                                 ruleCategoryGroupView(category: group.category, rules: group.rules)
                             }
                         } else {
-                            VStack(spacing: 5) {
-                                ForEach(visibleRules) { rule in
-                                    compactRuleRow(rule, showCategoryPill: selectedRuleCategory == "All")
-                                }
+                            ForEach(visibleRules) { rule in
+                                makeRuleRow(rule, isSecondaryScope: isSecondaryScope, showCategoryPill: selectedRuleCategory == "All")
                             }
                         }
                     }
                     .padding(.horizontal, 18)
-                    .padding(.bottom, 6)
+                    .padding(.bottom, 8)
                 }
             }
         }
         .sheet(item: $editingTagRule) { rule in
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Edit Tag for \(rule.target)")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                Text("Leave empty to use auto-category (\(VPNRule.autoCategory(target: rule.target, label: rule.label))).")
+            editTagSheet(for: rule)
+        }
+    }
+
+    private func applyLivePill(needsApply: Bool) -> some View {
+        let bg: Color = needsApply
+            ? Color.orange.opacity(0.24)
+            : Color.white.opacity(vpnService.isRefreshingBypass ? 0.05 : 0.075)
+        let stroke: Color = needsApply ? Color.orange.opacity(0.60) : Color.white.opacity(0.08)
+        let fg: Color = needsApply ? .orange : (vpnService.isRefreshingBypass ? .white.opacity(0.45) : .white.opacity(0.82))
+        let icon: String = vpnService.isRefreshingBypass ? "arrow.clockwise" : (needsApply ? "bolt.fill" : "arrow.clockwise")
+        let label: String = vpnService.isRefreshingBypass ? "Applying…" : (needsApply ? "Apply Live" : "Refresh")
+
+        return Button {
+            vpnService.refreshBypassAndIPs()
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .bold))
+                Text(label)
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(Capsule().fill(bg))
+            .overlay(Capsule().stroke(stroke, lineWidth: 1))
+            .foregroundStyle(fg)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(vpnService.isRefreshingBypass)
+        .help(needsApply ? "Reload live VPN tunnel with your latest rule changes" : "Flush DNS cache and refresh domain IP resolutions")
+    }
+
+    private func smartAddRuleBar(isSecondaryScope: Bool) -> some View {
+        let accent: Color = isSecondaryScope ? .purple : .cyan
+        let inputEmpty: Bool = newRuleTarget.trimmingCharacters(in: .whitespaces).isEmpty
+        let strokeColor: Color = {
+            if duplicateRuleAlert != nil { return Color.orange.opacity(0.75) }
+            if isRuleInputFocused { return accent.opacity(0.65) }
+            return isSecondaryScope ? Color.purple.opacity(0.28) : Color.white.opacity(0.11)
+        }()
+        let placeholder: String = isSecondaryScope
+            ? "iust.ac.ir, *.iust.ac.ir, or 172.20.0.0/16"
+            : (vpnService.store.mode == .vpnDefault
+                ? "Domain, pattern (*.ir), or IP to bypass VPN 1"
+                : "Domain, pattern (*.ir), or IP via VPN 1")
+        let typeBg: Color = effectiveNewRuleType.accentColor.opacity(0.20)
+        let addBtnBg: Color = inputEmpty ? Color.white.opacity(0.08) : accent.opacity(0.88)
+        let addBtnFg: Color = inputEmpty ? Color.white.opacity(0.35) : Color.black
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Menu {
+                    Button("Auto-detect") { newRuleTypeOverride = nil }
+                    Divider()
+                    ForEach(VPNRuleType.allCases) { t in
+                        Button(t.label) { newRuleTypeOverride = t }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(effectiveNewRuleType.shortLabel)
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 6.5, weight: .bold))
+                            .opacity(0.75)
+                    }
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 4.5)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(typeBg))
+                    .foregroundStyle(effectiveNewRuleType.accentColor)
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(newRuleTypeOverride == nil ? "Auto-detected rule type (click to override)" : "Manual rule type override")
+
+                TextField(placeholder, text: $newRuleTarget)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .focused($isRuleInputFocused)
+                    .onSubmit { submitNewRule() }
+                    .onChange(of: newRuleTarget) { _ in
+                        if duplicateRuleAlert != nil {
+                            duplicateRuleAlert = nil
+                            duplicateExistingRule = nil
+                        }
+                    }
+
+                if !newRuleTarget.isEmpty {
+                    Button {
+                        newRuleTarget = ""
+                        duplicateRuleAlert = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.35))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Divider()
+                    .frame(height: 15)
+                    .overlay(Color.white.opacity(0.11))
+
+                TextField("Tag", text: $newRuleTag)
+                    .textFieldStyle(.plain)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.55))
-                TextField("Optional custom tag", text: $editingTagText)
-                    .textFieldStyle(.roundedBorder)
-                HStack {
-                    Button("Auto") {
-                        if selectedRuleScope == .secondary {
-                            vpnService.updateSecondaryRuleTag(rule, tag: "")
-                        } else {
-                            vpnService.updateRuleTag(rule, tag: "")
-                        }
-                        editingTagRule = nil
+                    .frame(width: 58)
+                    .onSubmit { submitNewRule() }
+
+                Button {
+                    submitNewRule()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9.5, weight: .heavy))
+                        Text("Add")
+                            .font(.system(size: 10.5, weight: .bold))
                     }
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 4.5)
+                    .background(Capsule().fill(addBtnBg))
+                    .foregroundStyle(addBtnFg)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(inputEmpty)
+                .help(isSecondaryScope ? "Add URL to VPN 2 (Return)" : "Add rule to VPN 1 (Return)")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.black.opacity(0.46)))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(strokeColor, lineWidth: isRuleInputFocused ? 1.2 : 1))
+            .animation(.easeOut(duration: 0.14), value: isRuleInputFocused)
+
+            if let dupMsg = duplicateRuleAlert {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.orange)
+                    Text(dupMsg)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
                     Spacer()
-                    Button("Cancel") {
-                        editingTagRule = nil
+                    Button("Dismiss") {
+                        duplicateRuleAlert = nil
+                        duplicateExistingRule = nil
                     }
-                    Button("Save") {
-                        if selectedRuleScope == .secondary {
-                            vpnService.updateSecondaryRuleTag(rule, tag: editingTagText)
-                        } else {
-                            vpnService.updateRuleTag(rule, tag: editingTagText)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4.5)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.orange.opacity(0.14)))
+            } else if let preview = livePatternPreview {
+                HStack(spacing: 5) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.purple)
+                    Text(preview)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.purple.opacity(0.92))
+                }
+                .padding(.horizontal, 4)
+            }
+        }
+        .padding(.horizontal, 18)
+    }
+
+    private func ruleFilterToolbar(allCount: Int) -> some View {
+        let kindActive: Bool = selectedRuleKindFilter != .all
+        let kindBg: Color = kindActive ? Color.cyan.opacity(0.18) : Color.white.opacity(0.055)
+        let kindFg: Color = kindActive ? .cyan : .white.opacity(0.72)
+        let kindStroke: Color = kindActive ? Color.cyan.opacity(0.40) : Color.white.opacity(0.07)
+
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.38))
+                    TextField("Filter \(allCount) items…", text: $ruleSearchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                    if !ruleSearchText.isEmpty {
+                        Button {
+                            ruleSearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.40))
                         }
-                        editingTagRule = nil
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.055)))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.white.opacity(0.06), lineWidth: 1))
+
+                Menu {
+                    ForEach(RuleKindFilter.allCases) { f in
+                        Button {
+                            selectedRuleKindFilter = f
+                        } label: {
+                            HStack {
+                                Text(f.rawValue)
+                                if selectedRuleKindFilter == f {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(selectedRuleKindFilter.rawValue)
+                            .font(.system(size: 10, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 6.5, weight: .bold))
+                            .opacity(0.7)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(kindBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(kindStroke, lineWidth: 1))
+                    .foregroundStyle(kindFg)
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+
+            if ruleCategories.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(ruleCategories, id: \.name) { cat in
+                            categoryFilterChip(name: cat.name, count: cat.count)
+                        }
+                    }
                 }
             }
-            .padding(16)
-            .frame(width: 320)
-            .preferredColorScheme(.dark)
         }
+        .padding(.horizontal, 18)
+    }
+
+    private func categoryFilterChip(name: String, count: Int) -> some View {
+        let selected: Bool = selectedRuleCategory == name
+        let accent: Color = selectedRuleScope.accentColor
+        let bg: Color = selected ? accent.opacity(0.20) : Color.white.opacity(0.05)
+        let stroke: Color = selected ? accent.opacity(0.45) : Color.white.opacity(0.06)
+        let fg: Color = selected ? accent : Color.white.opacity(0.72)
+        let countFg: Color = selected ? accent.opacity(0.9) : Color.white.opacity(0.40)
+
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                selectedRuleCategory = name
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(name)
+                    .font(.system(size: 10, weight: selected ? .bold : .medium))
+                Text("\(count)")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(countFg)
+            }
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 3.5)
+            .background(Capsule().fill(bg))
+            .overlay(Capsule().stroke(stroke, lineWidth: 1))
+            .foregroundStyle(fg)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func rulesEmptyState(isSecondaryScope: Bool) -> some View {
+        let icon: String = isSecondaryScope ? "arrow.triangle.swap" : "arrow.triangle.branch"
+        let accent: Color = isSecondaryScope ? .purple : .cyan
+        let title: String = isSecondaryScope
+            ? "No VPN 2 URLs yet"
+            : (vpnService.store.mode == .vpnDefault ? "No bypass rules yet" : "No VPN 1 rules yet")
+        let subtitle: String = isSecondaryScope
+            ? "Add domains like iust.ac.ir or *.iust.ac.ir above to always route them through VPN 2."
+            : "Add a domain, wildcard pattern, or IP above — or start quickly with a preset below."
+
+        return VStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(accent.opacity(0.14))
+                    .frame(width: 44, height: 44)
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(accent.opacity(0.9))
+            }
+
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.86))
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            }
+
+            if !isSecondaryScope {
+                HStack(spacing: 6) {
+                    quickPresetChip("*.ir Domains", color: .green) {
+                        vpnService.addPresetRules(service: "Iran (.ir)")
+                    }
+                    quickPresetChip("Google & YouTube", color: .cyan) {
+                        vpnService.addGoogleServiceRule()
+                    }
+                    quickPresetChip("Telegram", color: .blue) {
+                        vpnService.addPresetRules(service: "Telegram")
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 24)
+    }
+
+    private func quickPresetChip(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "plus")
+                    .font(.system(size: 8.5, weight: .bold))
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(color.opacity(0.15)))
+            .overlay(Capsule().stroke(color.opacity(0.32), lineWidth: 1))
+            .foregroundStyle(color)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func editTagSheet(for rule: VPNRule) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit Tag for \(rule.target)")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white)
+            Text("Leave empty to use auto-category (\(VPNRule.autoCategory(target: rule.target, label: rule.label))).")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.white.opacity(0.55))
+            TextField("Optional custom tag", text: $editingTagText)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("Auto") {
+                    if selectedRuleScope == .secondary {
+                        vpnService.updateSecondaryRuleTag(rule, tag: "")
+                    } else {
+                        vpnService.updateRuleTag(rule, tag: "")
+                    }
+                    editingTagRule = nil
+                }
+                Spacer()
+                Button("Cancel") {
+                    editingTagRule = nil
+                }
+                Button("Save") {
+                    if selectedRuleScope == .secondary {
+                        vpnService.updateSecondaryRuleTag(rule, tag: editingTagText)
+                    } else {
+                        vpnService.updateRuleTag(rule, tag: editingTagText)
+                    }
+                    editingTagRule = nil
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+        .preferredColorScheme(.dark)
     }
 
     @ViewBuilder
     private func ruleCategoryGroupView(category: String, rules: [VPNRule]) -> some View {
-        let isCollapsed = collapsedRuleCategories.contains(category)
-        let enabledCount = rules.filter(\.enabled).count
-        let allEnabled = enabledCount == rules.count
+        let isCollapsed: Bool = collapsedRuleCategories.contains(category)
+        let enabledCount: Int = rules.filter(\.enabled).count
+        let allEnabled: Bool = enabledCount == rules.count
 
-        VStack(spacing: 5) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
+        VStack(spacing: 4) {
+            RuleCategoryHeaderView(
+                category: category,
+                enabledCount: enabledCount,
+                totalCount: rules.count,
+                isCollapsed: isCollapsed,
+                allEnabled: allEnabled,
+                onToggleCollapse: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
                         if isCollapsed {
                             collapsedRuleCategories.remove(category)
                         } else {
                             collapsedRuleCategories.insert(category)
                         }
                     }
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.5))
-                            .frame(width: 11)
-
-                        Text(category)
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.92))
-
-                        Text("\(enabledCount)/\(rules.count)")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule().fill(enabledCount > 0 ? Color.cyan.opacity(0.15) : Color.white.opacity(0.08)))
-                            .foregroundStyle(enabledCount > 0 ? .cyan : .white.opacity(0.45))
-
-                        Spacer()
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                // Quick toggle for entire group
-                Button {
+                },
+                onToggleAll: {
                     vpnService.setRulesEnabled(rules, enabled: !allEnabled)
-                } label: {
-                    Text(allEnabled ? "Disable All" : "Enable All")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(Color.white.opacity(0.06)))
-                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.055)))
+            )
 
             if !isCollapsed {
-                VStack(spacing: 4) {
+                VStack(spacing: 3.5) {
                     ForEach(rules) { rule in
-                        compactRuleRow(rule, showCategoryPill: false)
+                        makeRuleRow(rule, isSecondaryScope: false, showCategoryPill: false)
                     }
                 }
+                .padding(.leading, 4)
             }
         }
+    }
+
+    private func makeRuleRow(_ rule: VPNRule, isSecondaryScope: Bool, showCategoryPill: Bool) -> some View {
+        let resolvedIPs: [String] = vpnService.resolvedIPsByRuleID[rule.id] ?? []
+        let overriddenBypass: String? = isSecondaryScope ? overriddenBypassTarget(for: rule) : nil
+        return RuleRowView(
+            rule: rule,
+            isSecondaryScope: isSecondaryScope,
+            showCategoryPill: showCategoryPill,
+            resolvedIPs: resolvedIPs,
+            overriddenBypass: overriddenBypass,
+            onMove: {
+                if isSecondaryScope {
+                    vpnService.moveRuleToPrimary(rule)
+                } else {
+                    vpnService.moveRuleToSecondary(rule)
+                }
+            },
+            onEditTag: {
+                editingTagRule = rule
+                editingTagText = rule.tag
+            },
+            onToggle: {
+                if isSecondaryScope {
+                    vpnService.toggleSecondaryRule(rule)
+                } else {
+                    vpnService.toggleRule(rule)
+                }
+            },
+            onDelete: {
+                if isSecondaryScope {
+                    vpnService.deleteSecondaryRule(rule)
+                } else {
+                    vpnService.deleteRule(rule)
+                }
+            },
+            onCopy: {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(rule.target, forType: .string)
+                vpnService.setFeedback("Copied \(rule.target)")
+            }
+        )
     }
 
     private func ruleScopeButton(_ scope: RuleScopeTab, count: Int) -> some View {
         let selected: Bool = selectedRuleScope == scope
         let accent: Color = scope.accentColor
-        let bg: Color = selected ? accent.opacity(0.22) : Color.white.opacity(0.06)
-        let stroke: Color = selected ? accent.opacity(0.55) : Color.white.opacity(0.08)
-        let fg: Color = selected ? accent : Color.white.opacity(0.75)
-        let countColor: Color = selected ? accent.opacity(0.95) : Color.white.opacity(0.45)
+        let bg: Color = selected ? accent.opacity(0.22) : Color.clear
+        let stroke: Color = selected ? accent.opacity(0.45) : Color.clear
+        let fg: Color = selected ? accent : Color.white.opacity(0.68)
+        let countBg: Color = selected ? accent.opacity(0.22) : Color.white.opacity(0.08)
+        let countFg: Color = selected ? accent : Color.white.opacity(0.48)
 
         return Button {
             withAnimation(.easeInOut(duration: 0.14)) {
@@ -1293,15 +1433,18 @@ struct VPNConfigWindowView: View {
             HStack(spacing: 5) {
                 Circle()
                     .fill(accent.opacity(selected || count > 0 ? 0.95 : 0.35))
-                    .frame(width: 6, height: 6)
+                    .frame(width: 5.5, height: 5.5)
                 Text(scope.rawValue)
                     .font(.system(size: 10.5, weight: selected ? .bold : .semibold))
                 Text("\(count)")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(countColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(countBg))
+                    .foregroundStyle(countFg)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 4.5)
             .background(Capsule().fill(bg))
             .overlay(Capsule().stroke(stroke, lineWidth: 1))
             .foregroundStyle(fg)
@@ -1310,12 +1453,10 @@ struct VPNConfigWindowView: View {
         .buttonStyle(.plain)
     }
 
-    private func primaryScopeHeader() -> some View {
-        let hint: String = vpnService.store.mode == .vpnDefault
-            ? "Default: All → VPN 1 · URLs listed below bypass VPN 1 directly."
-            : "Default: All → Direct · URLs listed below route through VPN 1."
+    private func primaryTrafficFlowCard(primaryRuleCount: Int) -> some View {
+        let isVPNDefault: Bool = vpnService.store.mode == .vpnDefault
 
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
                 Picker("", selection: Binding(
                     get: { vpnService.store.mode },
@@ -1375,16 +1516,16 @@ struct VPNConfigWindowView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "sparkles")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 9.5, weight: .bold))
                         Text("Presets")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 7.5, weight: .bold))
+                            .font(.system(size: 6.5, weight: .bold))
                             .opacity(0.7)
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
-                    .background(Capsule().fill(Color.white.opacity(0.09)))
+                    .background(Capsule().fill(Color.white.opacity(0.08)))
                     .foregroundStyle(.white.opacity(0.85))
                     .contentShape(Capsule())
                 }
@@ -1393,193 +1534,75 @@ struct VPNConfigWindowView: View {
                 .fixedSize()
             }
 
-            Text(hint)
-                .font(.system(size: 9.5))
-                .foregroundStyle(.white.opacity(0.45))
-                .padding(.horizontal, 2)
+            HStack(spacing: 8) {
+                RuleTrafficFlowBadge(
+                    source: "All traffic",
+                    destination: isVPNDefault ? "VPN 1" : "Direct ISP",
+                    color: isVPNDefault ? .cyan : .green
+                )
+                RuleTrafficFlowBadge(
+                    source: "\(primaryRuleCount) active",
+                    destination: isVPNDefault ? "Bypass ISP" : "VPN 1",
+                    color: isVPNDefault ? .green : .cyan
+                )
+                Spacer(minLength: 0)
+            }
         }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.07), lineWidth: 1))
         .padding(.horizontal, 18)
     }
 
-    private func secondaryScopeHeader(secondaryActive: Bool, secondaryCount: Int) -> some View {
+    private func secondaryTrafficFlowCard(secondaryActive: Bool, secondaryCount: Int) -> some View {
         let statusColor: Color = secondaryActive ? .purple : .orange
         let statusText: String = secondaryActive
-            ? "Connected: \(vpnService.liveStatus.secondaryLabel)"
-            : (secondaryCount > 0 ? "V2 offline → falls back to VPN 1" : "Connect a V2 server in Configs")
+            ? vpnService.liveStatus.secondaryLabel
+            : (secondaryCount > 0 ? "Offline → falls back to VPN 1" : "No VPN 2 connected")
+        let enabledSecCount: Int = vpnService.store.secondaryRules.filter(\.enabled).count
 
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(statusColor)
-                        .frame(width: 5.5, height: 5.5)
+                        .frame(width: 6, height: 6)
+                        .shadow(color: secondaryActive ? Color.purple.opacity(0.6) : .clear, radius: 3)
                     Text(statusText)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(statusColor.opacity(0.95))
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 8.5)
-                .padding(.vertical, 4)
+                .padding(.vertical, 3.5)
                 .background(Capsule().fill(statusColor.opacity(0.14)))
 
                 Spacer(minLength: 4)
+
+                Text("Mode-independent")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.42))
             }
 
-            Text("Always routed through VPN 2 (independent of VPN 1's mode). Specific Bypass rules (like vpn.iust.ac.ir) still override them.")
-                .font(.system(size: 9.5))
-                .foregroundStyle(.white.opacity(0.45))
-                .padding(.horizontal, 2)
+            HStack(spacing: 8) {
+                RuleTrafficFlowBadge(
+                    source: "\(enabledSecCount) listed URL\(enabledSecCount == 1 ? "" : "s")",
+                    destination: "VPN 2",
+                    color: .purple
+                )
+                Text("Overrides broader Bypass rules")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.white.opacity(0.42))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
         }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.purple.opacity(0.065)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.purple.opacity(0.24), lineWidth: 1))
         .padding(.horizontal, 18)
-    }
-
-    private func compactRuleRow(_ rule: VPNRule, showCategoryPill: Bool) -> some View {
-        let isSecondaryScope: Bool = selectedRuleScope == .secondary
-        let resolvedIPs: [String] = vpnService.resolvedIPsByRuleID[rule.id] ?? []
-        let overriddenBypass: String? = isSecondaryScope ? overriddenBypassTarget(for: rule) : nil
-
-        let typeBg: Color = rule.type.accentColor.opacity(rule.enabled ? 0.20 : 0.08)
-        let typeFg: Color = rule.type.accentColor.opacity(rule.enabled ? 1.0 : 0.45)
-        let targetTextColor: Color = rule.enabled ? Color.white : Color.white.opacity(0.38)
-        let catBg: Color = rule.tag.isEmpty ? Color.white.opacity(0.08) : Color.purple.opacity(0.20)
-        let catFg: Color = rule.tag.isEmpty ? Color.white.opacity(0.55) : Color.purple
-        let tagIconColor: Color = rule.tag.isEmpty ? Color.white.opacity(0.32) : Color.purple.opacity(0.85)
-        let subtitle: String? = rule.patternSummary ?? (rule.label.isEmpty ? nil : rule.label)
-        let subtitleColor: Color = rule.type == .pattern ? Color.purple.opacity(0.75) : Color.white.opacity(0.42)
-        let extraIPCount: Int = max(0, resolvedIPs.count - 2)
-        let resolvedIPText: String = resolvedIPs.prefix(2).joined(separator: ", ") + (extraIPCount > 0 ? " +\(extraIPCount)" : "")
-
-        let rowFill: Color = (isSecondaryScope && rule.enabled)
-            ? Color.purple.opacity(0.065)
-            : Color.white.opacity(rule.enabled ? 0.045 : 0.02)
-        let rowStroke: Color = (isSecondaryScope && rule.enabled)
-            ? Color.purple.opacity(0.28)
-            : Color.clear
-
-        let moveLabel: String = isSecondaryScope ? "→ V1" : "→ V2"
-        let moveColor: Color = isSecondaryScope ? .cyan : .purple
-        let moveHelp: String = isSecondaryScope ? "Move this URL to VPN 1 Rules" : "Move this URL to VPN 2 URLs"
-
-        return HStack(spacing: 8) {
-            Text(rule.type.shortLabel)
-                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                .frame(width: 32)
-                .padding(.vertical, 2.5)
-                .background(Capsule().fill(typeBg))
-                .foregroundStyle(typeFg)
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                HStack(spacing: 6) {
-                    Text(rule.target)
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(targetTextColor)
-                        .lineLimit(1)
-
-                    if let overriddenBypass {
-                        Text("Overrides \(overriddenBypass)")
-                            .font(.system(size: 8, weight: .bold))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.purple.opacity(0.20)))
-                            .foregroundStyle(.purple)
-                            .help("More specific than \(overriddenBypass), so it routes via VPN 2 instead of Bypass.")
-                    }
-
-                    if showCategoryPill {
-                        Text(rule.resolvedCategory)
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(catBg))
-                            .foregroundStyle(catFg)
-                    }
-                }
-
-                if subtitle != nil || !resolvedIPs.isEmpty {
-                    HStack(spacing: 6) {
-                        if let subtitle {
-                            Text(subtitle)
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(subtitleColor)
-                                .lineLimit(1)
-                        }
-                        if !resolvedIPs.isEmpty {
-                            Text(resolvedIPText)
-                                .font(.system(size: 9, design: .monospaced))
-                                .foregroundStyle(.green.opacity(0.75))
-                                .help(resolvedIPs.joined(separator: "\n"))
-                        }
-                    }
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                if isSecondaryScope {
-                    vpnService.moveRuleToPrimary(rule)
-                } else {
-                    vpnService.moveRuleToSecondary(rule)
-                }
-            } label: {
-                Text(moveLabel)
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 5.5)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(moveColor.opacity(0.14)))
-                    .foregroundStyle(moveColor.opacity(0.9))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(moveHelp)
-
-            Button {
-                editingTagRule = rule
-                editingTagText = rule.tag
-            } label: {
-                Image(systemName: "tag")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(tagIconColor)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Edit tag (\(rule.resolvedCategory))")
-
-            Toggle("", isOn: Binding(
-                get: { rule.enabled },
-                set: { _ in
-                    if isSecondaryScope {
-                        vpnService.toggleSecondaryRule(rule)
-                    } else {
-                        vpnService.toggleRule(rule)
-                    }
-                }
-            ))
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .labelsHidden()
-
-            Button {
-                if isSecondaryScope {
-                    vpnService.deleteSecondaryRule(rule)
-                } else {
-                    vpnService.deleteRule(rule)
-                }
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.red.opacity(0.65))
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Delete rule")
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 9).fill(rowFill))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(rowStroke, lineWidth: 1))
     }
 
     private func submitNewRule() {
@@ -2264,6 +2287,265 @@ private struct ServerEditorView: View {
                 .padding(.vertical, 7)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.55)))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.09), lineWidth: 1))
+        }
+    }
+}
+
+// MARK: - Dedicated Rules Panel Components
+
+private struct RuleTrafficFlowBadge: View {
+    let source: String
+    let destination: String
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 4.5) {
+            Text(source)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.62))
+            Image(systemName: "arrow.right")
+                .font(.system(size: 8, weight: .bold))
+                .foregroundStyle(color.opacity(0.85))
+            Text(destination)
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(color)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(Capsule().fill(color.opacity(0.11)))
+        .overlay(Capsule().stroke(color.opacity(0.24), lineWidth: 0.8))
+    }
+}
+
+private struct RuleCategoryHeaderView: View {
+    let category: String
+    let enabledCount: Int
+    let totalCount: Int
+    let isCollapsed: Bool
+    let allEnabled: Bool
+    let onToggleCollapse: () -> Void
+    let onToggleAll: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        let countColor: Color = enabledCount > 0 ? .cyan : .white.opacity(0.42)
+        let countBg: Color = enabledCount > 0 ? Color.cyan.opacity(0.14) : Color.white.opacity(0.07)
+        let headerFill: Color = isHovered ? Color.white.opacity(0.075) : Color.white.opacity(0.048)
+
+        HStack(spacing: 8) {
+            Button(action: onToggleCollapse) {
+                HStack(spacing: 7) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.48))
+                        .frame(width: 11)
+
+                    Text(category)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.92))
+
+                    Text("\(enabledCount)/\(totalCount)")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(countBg))
+                        .foregroundStyle(countColor)
+
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onToggleAll) {
+                Text(allEnabled ? "Disable All" : "Enable All")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(isHovered ? 0.78 : 0.45))
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color.white.opacity(isHovered ? 0.11 : 0.05)))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .opacity(isHovered || !allEnabled ? 1.0 : 0.0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(headerFill))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.white.opacity(isHovered ? 0.10 : 0.05), lineWidth: 0.8))
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct RuleRowView: View {
+    let rule: VPNRule
+    let isSecondaryScope: Bool
+    let showCategoryPill: Bool
+    let resolvedIPs: [String]
+    let overriddenBypass: String?
+    let onMove: () -> Void
+    let onEditTag: () -> Void
+    let onToggle: () -> Void
+    let onDelete: () -> Void
+    let onCopy: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        let typeBg: Color = rule.type.accentColor.opacity(rule.enabled ? 0.18 : 0.07)
+        let typeStroke: Color = rule.type.accentColor.opacity(rule.enabled ? 0.28 : 0.10)
+        let typeFg: Color = rule.type.accentColor.opacity(rule.enabled ? 1.0 : 0.42)
+        let targetColor: Color = rule.enabled ? Color.white.opacity(0.95) : Color.white.opacity(0.38)
+        let subtitle: String? = rule.patternSummary ?? (rule.label.isEmpty ? nil : rule.label)
+        let subtitleColor: Color = rule.type == .pattern ? Color.purple.opacity(0.78) : Color.white.opacity(0.42)
+        let extraIPCount: Int = max(0, resolvedIPs.count - 2)
+        let resolvedIPText: String = resolvedIPs.prefix(2).joined(separator: ", ") + (extraIPCount > 0 ? " +\(extraIPCount)" : "")
+        let moveLabel: String = isSecondaryScope ? "→ V1" : "→ V2"
+        let moveColor: Color = isSecondaryScope ? .cyan : .purple
+        let catBg: Color = rule.tag.isEmpty ? Color.white.opacity(0.08) : Color.purple.opacity(0.18)
+        let catFg: Color = rule.tag.isEmpty ? Color.white.opacity(0.55) : Color.purple
+
+        let rowFill: Color = {
+            if isSecondaryScope && rule.enabled {
+                return Color.purple.opacity(isHovered ? 0.10 : 0.06)
+            }
+            if isHovered {
+                return Color.white.opacity(rule.enabled ? 0.075 : 0.04)
+            }
+            return Color.white.opacity(rule.enabled ? 0.038 : 0.018)
+        }()
+
+        let rowStroke: Color = {
+            if isSecondaryScope && rule.enabled {
+                return Color.purple.opacity(isHovered ? 0.42 : 0.24)
+            }
+            return isHovered ? Color.white.opacity(0.11) : Color.white.opacity(0.04)
+        }()
+
+        HStack(spacing: 9) {
+            Text(rule.type.shortLabel)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .frame(width: 32, height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(typeBg))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(typeStroke, lineWidth: 0.7))
+                .foregroundStyle(typeFg)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(rule.target)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .strikethrough(!rule.enabled, color: Color.white.opacity(0.32))
+                        .foregroundStyle(targetColor)
+                        .lineLimit(1)
+
+                    if let overriddenBypass {
+                        Text("Overrides \(overriddenBypass)")
+                            .font(.system(size: 8, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.purple.opacity(0.20)))
+                            .foregroundStyle(.purple)
+                            .help("More specific than \(overriddenBypass), so it routes via VPN 2 instead of Bypass.")
+                    }
+
+                    if showCategoryPill {
+                        Text(rule.resolvedCategory)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(catBg))
+                            .foregroundStyle(catFg)
+                    }
+                }
+
+                if subtitle != nil || !resolvedIPs.isEmpty {
+                    HStack(spacing: 6) {
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(subtitleColor)
+                                .lineLimit(1)
+                        }
+                        if !resolvedIPs.isEmpty {
+                            Text(resolvedIPText)
+                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 0.5)
+                                .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.green.opacity(0.11)))
+                                .foregroundStyle(.green.opacity(0.85))
+                                .help(resolvedIPs.joined(separator: "\n"))
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            // Hover-revealed secondary actions keep long lists calm and scannable
+            HStack(spacing: 3) {
+                Button(action: onMove) {
+                    Text(moveLabel)
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(moveColor.opacity(0.16)))
+                        .foregroundStyle(moveColor)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(isSecondaryScope ? "Move to VPN 1 Rules" : "Move to VPN 2 URLs")
+
+                Button(action: onEditTag) {
+                    Image(systemName: "tag")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(rule.tag.isEmpty ? Color.white.opacity(0.55) : Color.purple)
+                        .frame(width: 21, height: 21)
+                        .background(Circle().fill(Color.white.opacity(0.06)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Edit tag (\(rule.resolvedCategory))")
+
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.red.opacity(0.85))
+                        .frame(width: 21, height: 21)
+                        .background(Circle().fill(Color.red.opacity(0.11)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Delete rule")
+            }
+            .opacity(isHovered ? 1.0 : 0.0)
+            .allowsHitTesting(isHovered)
+
+            Toggle("", isOn: Binding(get: { rule.enabled }, set: { _ in onToggle() }))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6.5)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(rowFill))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(rowStroke, lineWidth: 0.8))
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .contextMenu {
+            Button("Copy Target", action: onCopy)
+            Button("Edit Tag…", action: onEditTag)
+            Button(isSecondaryScope ? "Move to VPN 1 Rules" : "Move to VPN 2 URLs", action: onMove)
+            Divider()
+            Button(rule.enabled ? "Disable" : "Enable", action: onToggle)
+            Button("Delete", role: .destructive, action: onDelete)
         }
     }
 }
