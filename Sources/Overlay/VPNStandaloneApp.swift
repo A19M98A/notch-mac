@@ -45,9 +45,9 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         let appMenu = NSMenu()
         appMenu.addItem(NSMenuItem(title: "Open VPN Window", action: #selector(openMainWindow), keyEquivalent: "o"))
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(NSMenuItem(title: "Hide NotchPulse VPN", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        appMenu.addItem(NSMenuItem(title: "Hide v2v", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(NSMenuItem(title: "Quit NotchPulse VPN", action: #selector(quitApp), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "Quit v2v", action: #selector(quitApp), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -109,7 +109,7 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             tint = .labelColor
         }
         let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "NotchPulse VPN")?
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "v2v")?
             .withSymbolConfiguration(cfg)
         if st.connected {
             img?.isTemplate = false
@@ -120,8 +120,8 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         }
         button.image = img
         button.toolTip = st.connected
-            ? (st.secondaryConnected ? "VPN 1: \(st.providerLabel) · VPN 2: \(st.secondaryLabel)" : "Connected: \(st.providerLabel)")
-            : "NotchPulse VPN (Disconnected)"
+            ? (st.secondaryConnected ? "v2v · V1: \(st.providerLabel) · V2: \(st.secondaryLabel)" : "v2v · Connected: \(st.providerLabel)")
+            : "v2v (Disconnected)"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -217,7 +217,7 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
 
         menu.addItem(NSMenuItem.separator())
 
-        let quitItem = NSMenuItem(title: "Quit NotchPulse VPN", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit v2v", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }

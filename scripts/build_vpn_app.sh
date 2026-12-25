@@ -3,12 +3,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_NAME="Overlay"
-APP_NAME="NotchPulse VPN"
+APP_NAME="v2v"
 VERSION="${VERSION:-1.4.17}"
 BUILD_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
-RELEASE_ZIP="$BUILD_DIR/NotchPulseVPN-$VERSION-macOS-Universal.zip"
-RELEASE_DMG="$BUILD_DIR/NotchPulseVPN-$VERSION-macOS-Universal.dmg"
+RELEASE_ZIP="$BUILD_DIR/v2v-$VERSION-macOS-Universal.zip"
+RELEASE_DMG="$BUILD_DIR/v2v-$VERSION-macOS-Universal.dmg"
 
 echo "Building $APP_NAME v$VERSION (standalone VPN, release universal arm64 + x86_64, macOS 12.0+)..."
 cd "$ROOT_DIR"
@@ -33,8 +33,8 @@ rm -rf "$APP_BUNDLE" "$RELEASE_ZIP" "$RELEASE_DMG"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 
-lipo -create -output "$APP_BUNDLE/Contents/MacOS/NotchPulseVPN" "$ARM64_BIN" "$X86_BIN"
-chmod 755 "$APP_BUNDLE/Contents/MacOS/NotchPulseVPN"
+lipo -create -output "$APP_BUNDLE/Contents/MacOS/v2v" "$ARM64_BIN" "$X86_BIN"
+chmod 755 "$APP_BUNDLE/Contents/MacOS/v2v"
 
 if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
@@ -53,17 +53,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>NotchPulseVPN</string>
+    <string>v2v</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.amin.NotchPulseVPN</string>
+    <string>com.amin.v2v</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>NotchPulse VPN</string>
+    <string>v2v</string>
     <key>CFBundleDisplayName</key>
-    <string>NotchPulse VPN</string>
+    <string>v2v</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

@@ -26,7 +26,11 @@ final class VPNConfigWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
+        #if STANDALONE_VPN
+        window.title = "v2v"
+        #else
         window.title = "NotchPulse VPN"
+        #endif
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isOpaque = false

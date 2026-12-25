@@ -1,4 +1,4 @@
-name: Build and Release NotchPulse VPN (Standalone)
+name: Build and Release v2v (Standalone VPN)
 
 on:
   push:
@@ -47,5 +47,5 @@ jobs:
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: |
-            dist/NotchPulseVPN-*.dmg
-            dist/NotchPulseVPN-*.zip
+            dist/v2v-*.dmg
+            dist/v2v-*.zip
