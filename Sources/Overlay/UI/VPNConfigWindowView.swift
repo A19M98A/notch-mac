@@ -1226,7 +1226,7 @@ struct VPNConfigWindowView: View {
     }
 
     private func rulesEmptyState(isSecondaryScope: Bool) -> some View {
-        let icon: String = isSecondaryScope ? "arrow.triangle.swap" : "arrow.triangle.branch"
+        let icon: String = isSecondaryScope ? "arrow.left.arrow.right" : "arrow.triangle.branch"
         let accent: Color = isSecondaryScope ? .purple : .cyan
         let title: String = isSecondaryScope
             ? "No VPN 2 URLs yet"
