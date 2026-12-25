@@ -44,6 +44,9 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(NSMenuItem(title: "Open VPN Window", action: #selector(openMainWindow), keyEquivalent: "o"))
+        let checkUpdatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "u")
+        checkUpdatesItem.target = self
+        appMenu.addItem(checkUpdatesItem)
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Hide v2v", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         appMenu.addItem(NSMenuItem.separator())
@@ -215,6 +218,10 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         resetItem.target = self
         menu.addItem(resetItem)
 
+        let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "u")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(title: "Quit v2v", action: #selector(quitApp), keyEquivalent: "q")
@@ -224,6 +231,13 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
 
     @objc private func openMainWindow() {
         VPNConfigWindowController.show(vpnService: vpnService)
+    }
+
+    @objc private func checkForUpdates() {
+        VPNConfigWindowController.show(vpnService: vpnService)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            NotificationCenter.default.post(name: Notification.Name("v2v.openUpdatesSettings"), object: nil)
+        }
     }
 
     @objc private func connectSelected() {
