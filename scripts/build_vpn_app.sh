@@ -36,8 +36,10 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 lipo -create -output "$APP_BUNDLE/Contents/MacOS/v2v" "$ARM64_BIN" "$X86_BIN"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/v2v"
 
-if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
-    cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+if [ -f "$ROOT_DIR/Resources/v2v.icns" ]; then
+    cp "$ROOT_DIR/Resources/v2v.icns" "$APP_BUNDLE/Contents/Resources/v2v.icns"
+elif [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/v2v.icns"
 fi
 
 if [ -f "$ROOT_DIR/scripts/overlay_vpn_core.sh" ]; then
@@ -55,7 +57,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <key>CFBundleExecutable</key>
     <string>v2v</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
+    <string>v2v</string>
     <key>CFBundleIdentifier</key>
     <string>com.amin.v2v</string>
     <key>CFBundleInfoDictionaryVersion</key>
