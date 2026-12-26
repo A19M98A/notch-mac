@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# overlay-vpn-core v5
+# overlay-vpn-core v6
 # Standalone root-owned VPN core helper for Overlay (zero ocpanel/Python dependency).
 # Installed to /usr/local/libexec/overlay-vpn-core.sh (root:wheel, 0755).
 set -euo pipefail
@@ -100,6 +100,10 @@ case "${reason:-}" in
     MTU="${INTERNAL_IP4_MTU:-1350}"
     if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
       ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+      # Interface-scoped default route so sockets bound via bind_interface reach VPN #2
+      # without ever modifying the global macOS default route or DNS.
+      route -n delete -ifscope "$TUNDEV" default >/dev/null 2>&1 || true
+      route -n add -ifscope "$TUNDEV" default -interface "$TUNDEV" >/dev/null 2>&1 || true
     fi
     LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
     if [ -n "$LAN_GW" ] && [ -n "${VPNGATEWAY:-}" ]; then

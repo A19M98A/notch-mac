@@ -82,6 +82,9 @@ struct VPNConfigWindowView: View {
     @State private var sdrPops: [SDRPop] = []
     @State private var isLoadingSDR: Bool = false
     @State private var showResetNetworkAlert: Bool = false
+    #if STANDALONE_VPN
+    @StateObject private var updateService = UpdateService()
+    #endif
     @State private var isInstallingHelper: Bool = false
 
     var body: some View {
@@ -172,6 +175,12 @@ struct VPNConfigWindowView: View {
         .onAppear {
             vpnService.refresh()
         }
+        #if STANDALONE_VPN
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("v2v.openUpdatesSettings"))) { _ in
+            activeTab = .settings
+            updateService.checkForUpdates(silentIfUpToDate: false)
+        }
+        #endif
         .onChange(of: collapsedGroups) { updated in
             UserDefaults.standard.set(Array(updated), forKey: Self.collapsedConfigGroupsKey)
         }
@@ -204,12 +213,25 @@ struct VPNConfigWindowView: View {
                         .lineLimit(1)
 
                     if !vpnService.liveStatus.iface.isEmpty {
-                        Text(vpnService.liveStatus.iface)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.green.opacity(0.20)))
-                            .foregroundStyle(.green)
+                        let v1ChipText: String = vpnService.liveStatus.primaryPublicIP.isEmpty
+                            ? vpnService.liveStatus.iface
+                            : "\(vpnService.liveStatus.iface) · \(vpnService.liveStatus.primaryPublicIP)"
+                        Button {
+                            let copyVal = vpnService.liveStatus.primaryPublicIP.isEmpty ? vpnService.liveStatus.iface : vpnService.liveStatus.primaryPublicIP
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(copyVal, forType: .string)
+                            vpnService.setFeedback("Copied \(copyVal)")
+                        } label: {
+                            Text(v1ChipText)
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.green.opacity(0.20)))
+                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Primary VPN interface & egress IP (click to copy)")
                     }
 
                     if vpnService.liveStatus.connected, !vpnService.connectionHealth.badgeText.isEmpty {
@@ -230,13 +252,26 @@ struct VPNConfigWindowView: View {
                     }
 
                     if vpnService.liveStatus.secondaryConnected {
-                        Text("+ \(vpnService.liveStatus.secondaryLabel)")
-                            .font(.system(size: 10, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.purple.opacity(0.24)))
-                            .foregroundStyle(.purple)
-                            .lineLimit(1)
+                        let v2Text: String = vpnService.liveStatus.secondaryTunnelIP.isEmpty
+                            ? "+ \(vpnService.liveStatus.secondaryLabel)"
+                            : "+ \(vpnService.liveStatus.secondaryLabel) · \(vpnService.liveStatus.secondaryTunnelIP)"
+                        Button {
+                            let copyVal = vpnService.liveStatus.secondaryTunnelIP.isEmpty ? vpnService.liveStatus.secondaryIface : vpnService.liveStatus.secondaryTunnelIP
+                            guard !copyVal.isEmpty else { return }
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(copyVal, forType: .string)
+                            vpnService.setFeedback("Copied V2 IP: \(copyVal)")
+                        } label: {
+                            Text(v2Text)
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.purple.opacity(0.24)))
+                                .foregroundStyle(.purple)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help("VPN 2 (\(vpnService.liveStatus.secondaryIface)) tunnel IP (click to copy)")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -326,6 +361,13 @@ struct VPNConfigWindowView: View {
                                 .font(.system(size: 11, weight: .semibold))
                             Text(tab.rawValue)
                                 .font(.system(size: 11, weight: .semibold))
+                            #if STANDALONE_VPN
+                            if tab == .settings && updateService.hasUpdateAvailable {
+                                Circle()
+                                    .fill(Color.cyan)
+                                    .frame(width: 5.5, height: 5.5)
+                            }
+                            #endif
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
@@ -1226,7 +1268,7 @@ struct VPNConfigWindowView: View {
     }
 
     private func rulesEmptyState(isSecondaryScope: Bool) -> some View {
-        let icon: String = isSecondaryScope ? "arrow.triangle.swap" : "arrow.triangle.branch"
+        let icon: String = isSecondaryScope ? "arrow.left.arrow.right" : "arrow.triangle.branch"
         let accent: Color = isSecondaryScope ? .purple : .cyan
         let title: String = isSecondaryScope
             ? "No VPN 2 URLs yet"
@@ -1558,7 +1600,9 @@ struct VPNConfigWindowView: View {
     private func secondaryTrafficFlowCard(secondaryActive: Bool, secondaryCount: Int) -> some View {
         let statusColor: Color = secondaryActive ? .purple : .orange
         let statusText: String = secondaryActive
-            ? vpnService.liveStatus.secondaryLabel
+            ? (vpnService.liveStatus.secondaryTunnelIP.isEmpty
+                ? vpnService.liveStatus.secondaryLabel
+                : "\(vpnService.liveStatus.secondaryLabel) · \(vpnService.liveStatus.secondaryIface) (\(vpnService.liveStatus.secondaryTunnelIP))")
             : (secondaryCount > 0 ? "Offline → falls back to VPN 1" : "No VPN 2 connected")
         let enabledSecCount: Int = vpnService.store.secondaryRules.filter(\.enabled).count
 
@@ -1591,7 +1635,7 @@ struct VPNConfigWindowView: View {
                     destination: "VPN 2",
                     color: .purple
                 )
-                Text("Overrides broader Bypass rules")
+                Text("Always beats VPN 1 Bypass rules")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.white.opacity(0.42))
                     .lineLimit(1)
@@ -1876,10 +1920,174 @@ struct VPNConfigWindowView: View {
                 }
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
+
+                #if STANDALONE_VPN
+                standaloneUpdatesCard
+                #endif
             }
             .padding(.horizontal, 18)
         }
     }
+
+    #if STANDALONE_VPN
+    private var standaloneUpdatesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("v2v Updates & About")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.88))
+                    Text("Version \(updateService.currentVersion) · Universal (Intel & Apple Silicon) · macOS 12+")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.48))
+                }
+                Spacer()
+                Button {
+                    if let url = URL(string: "https://github.com/\(UpdateService.repo)/releases") {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "link")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Releases")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                    .foregroundStyle(.white.opacity(0.80))
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack {
+                Text("Update Channel")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+                Spacer()
+                Picker("", selection: $updateService.channel) {
+                    ForEach(UpdateChannel.allCases) { ch in
+                        Text(ch.title).tag(ch)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 150)
+            }
+
+            Divider().overlay(Color.white.opacity(0.07))
+
+            standaloneUpdateStatusRow
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
+    }
+
+    @ViewBuilder
+    private var standaloneUpdateStatusRow: some View {
+        switch updateService.state {
+        case .idle:
+            HStack {
+                Text("Checks GitHub Releases (v2v-v* / vpn-v* tags only)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.5))
+                Spacer()
+                checkUpdatesButton("Check for Updates")
+            }
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Checking GitHub for v2v updates…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.7))
+                Spacer()
+            }
+        case .upToDate(let ver):
+            HStack {
+                Label("v2v \(ver) is up to date", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.green)
+                Spacer()
+                checkUpdatesButton("Check Again")
+            }
+        case .available(let release):
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Label("Update available: \(release.tagName)", systemImage: "arrow.down.circle.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.cyan)
+                    Spacer()
+                    Button {
+                        updateService.downloadAndInstall(release)
+                    } label: {
+                        Text("Download & Install")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.cyan))
+                            .foregroundStyle(.black)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Text("Downloads Universal .zip, replaces v2v.app in place, and relaunches automatically.")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+        case .downloading(let progress):
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("Downloading update… \(Int(progress * 100))%")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                    Spacer()
+                    Button("Cancel") { updateService.cancelDownload() }
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .buttonStyle(.plain)
+                }
+                ProgressView(value: progress)
+                    .tint(.cyan)
+            }
+        case .installing:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Installing update & relaunching v2v…")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.cyan)
+                Spacer()
+            }
+        case .error(let msg):
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                Text(msg)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                Spacer()
+                checkUpdatesButton("Retry")
+            }
+        }
+    }
+
+    private func checkUpdatesButton(_ title: String) -> some View {
+        Button {
+            updateService.checkForUpdates(silentIfUpToDate: false)
+        } label: {
+            Text(title)
+                .font(.system(size: 10.5, weight: .bold))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.white.opacity(0.11)))
+                .foregroundStyle(.white.opacity(0.9))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+    #endif
 
     private func statusRow(_ title: String, ok: Bool, detail: String) -> some View {
         HStack(spacing: 8) {

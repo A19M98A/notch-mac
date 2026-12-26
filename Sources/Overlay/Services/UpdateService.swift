@@ -50,6 +50,30 @@ enum UpdateState: Equatable {
 final class UpdateService: NSObject, ObservableObject {
     static let repo = "A19M98A/notch-mac"
     static let localSigningIdentity = "NotchPulse Dev"
+    #if STANDALONE_VPN
+    static let appDisplayName = "v2v"
+    static let releaseTagPrefix = "v2v-v"
+    #else
+    static let appDisplayName = "NotchPulse"
+    static let releaseTagPrefix = "v"
+    #endif
+
+    private static func matchesCurrentApp(tag: String) -> Bool {
+        let lower = tag.lowercased()
+        #if STANDALONE_VPN
+        return lower.hasPrefix("v2v-v") || lower.hasPrefix("vpn-v")
+        #else
+        return lower.hasPrefix("v") && !lower.hasPrefix("v2v-") && !lower.hasPrefix("vpn-")
+        #endif
+    }
+
+    private static func stripTagPrefix(_ tag: String) -> String {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("v2v-v") { return String(trimmed.dropFirst(5)) }
+        if lower.hasPrefix("vpn-v") { return String(trimmed.dropFirst(5)) }
+        return trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+    }
 
     @Published var state: UpdateState = .idle
     @Published var lastChecked: Date? = nil
@@ -215,7 +239,7 @@ final class UpdateService: NSObject, ObservableObject {
         }
 
         let selectedChannel = channel
-        guard let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases?per_page=20") else {
+        guard let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases?per_page=30") else {
             if !silentIfUpToDate {
                 DispatchQueue.main.async { self.state = .error("Invalid release URL.") }
             }
@@ -224,7 +248,7 @@ final class UpdateService: NSObject, ObservableObject {
 
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("NotchPulse/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("\(Self.appDisplayName)/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             guard let self else { return }
@@ -257,10 +281,12 @@ final class UpdateService: NSObject, ObservableObject {
                 return
             }
 
-            // Filter out drafts and pick the best matching release for the selected channel
+            // Filter out drafts, match only THIS app's release stream (v2v vs NotchPulse), and apply channel filter
             let candidates = list.filter { item in
                 let isDraft = (item["draft"] as? Bool) ?? false
                 if isDraft { return false }
+                let tag = (item["tag_name"] as? String) ?? ""
+                if !Self.matchesCurrentApp(tag: tag) { return false }
                 let isPre = self.isReleaseDebugOrPrerelease(item)
                 switch selectedChannel {
                 case .stable:
@@ -271,8 +297,8 @@ final class UpdateService: NSObject, ObservableObject {
             }
 
             let best = candidates.max { a, b in
-                let va = ((a["tag_name"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-                let vb = ((b["tag_name"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                let va = Self.stripTagPrefix((a["tag_name"] as? String) ?? "")
+                let vb = Self.stripTagPrefix((b["tag_name"] as? String) ?? "")
                 return self.isVersion(vb, newerThan: va)
             }
 
@@ -286,19 +312,30 @@ final class UpdateService: NSObject, ObservableObject {
                 return
             }
 
-            let latestVersion = tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+            let latestVersion = Self.stripTagPrefix(tagName)
             let isPre = self.isReleaseDebugOrPrerelease(json)
             let htmlString = (json["html_url"] as? String) ?? "https://github.com/\(Self.repo)/releases"
             let htmlURL = URL(string: htmlString) ?? URL(string: "https://github.com/\(Self.repo)/releases")!
             let notes = (json["body"] as? String) ?? ""
 
             let assets = (json["assets"] as? [[String: Any]]) ?? []
+            #if STANDALONE_VPN
             let zipAsset = assets.first(where: {
                 let name = ($0["name"] as? String ?? "").lowercased()
-                return name.hasSuffix(".zip") && name.contains("notchpulse")
+                return name.hasSuffix(".zip") && name.contains("v2v")
             }) ?? assets.first(where: {
-                ($0["name"] as? String ?? "").lowercased().hasSuffix(".zip")
+                let name = ($0["name"] as? String ?? "").lowercased()
+                return name.hasSuffix(".zip") && name.contains("notchpulsevpn")
             })
+            #else
+            let zipAsset = assets.first(where: {
+                let name = ($0["name"] as? String ?? "").lowercased()
+                return name.hasSuffix(".zip") && name.contains("notchpulse") && !name.contains("notchpulsevpn") && !name.contains("v2v")
+            }) ?? assets.first(where: {
+                let name = ($0["name"] as? String ?? "").lowercased()
+                return name.hasSuffix(".zip") && !name.contains("v2v") && !name.contains("notchpulsevpn")
+            })
+            #endif
 
             DispatchQueue.main.async {
                 self.lastChecked = Date()
@@ -312,13 +349,13 @@ final class UpdateService: NSObject, ObservableObject {
                             releaseNotes: notes,
                             htmlURL: htmlURL,
                             downloadURL: dlURL,
-                            assetName: (zipAsset["name"] as? String) ?? "NotchPulse.zip",
+                            assetName: (zipAsset["name"] as? String) ?? "\(Self.appDisplayName).zip",
                             assetSize: (zipAsset["size"] as? Int64) ?? 0,
                             isPrerelease: isPre
                         )
                         self.state = .available(info)
                     } else if !silentIfUpToDate {
-                        self.state = .error("Release v\(latestVersion) found, but no .zip asset attached yet.")
+                        self.state = .error("Release \(tagName) found, but no .zip asset attached yet.")
                     }
                 } else {
                     if !silentIfUpToDate {
@@ -342,7 +379,7 @@ final class UpdateService: NSObject, ObservableObject {
         downloadSession = session
 
         var req = URLRequest(url: release.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
-        req.setValue("NotchPulse/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("\(Self.appDisplayName)/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let task = session.downloadTask(with: req)
         downloadTask = task
