@@ -213,12 +213,25 @@ struct VPNConfigWindowView: View {
                         .lineLimit(1)
 
                     if !vpnService.liveStatus.iface.isEmpty {
-                        Text(vpnService.liveStatus.iface)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.green.opacity(0.20)))
-                            .foregroundStyle(.green)
+                        let v1ChipText: String = vpnService.liveStatus.primaryPublicIP.isEmpty
+                            ? vpnService.liveStatus.iface
+                            : "\(vpnService.liveStatus.iface) · \(vpnService.liveStatus.primaryPublicIP)"
+                        Button {
+                            let copyVal = vpnService.liveStatus.primaryPublicIP.isEmpty ? vpnService.liveStatus.iface : vpnService.liveStatus.primaryPublicIP
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(copyVal, forType: .string)
+                            vpnService.setFeedback("Copied \(copyVal)")
+                        } label: {
+                            Text(v1ChipText)
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.green.opacity(0.20)))
+                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Primary VPN interface & egress IP (click to copy)")
                     }
 
                     if vpnService.liveStatus.connected, !vpnService.connectionHealth.badgeText.isEmpty {
@@ -239,13 +252,26 @@ struct VPNConfigWindowView: View {
                     }
 
                     if vpnService.liveStatus.secondaryConnected {
-                        Text("+ \(vpnService.liveStatus.secondaryLabel)")
-                            .font(.system(size: 10, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.purple.opacity(0.24)))
-                            .foregroundStyle(.purple)
-                            .lineLimit(1)
+                        let v2Text: String = vpnService.liveStatus.secondaryTunnelIP.isEmpty
+                            ? "+ \(vpnService.liveStatus.secondaryLabel)"
+                            : "+ \(vpnService.liveStatus.secondaryLabel) · \(vpnService.liveStatus.secondaryTunnelIP)"
+                        Button {
+                            let copyVal = vpnService.liveStatus.secondaryTunnelIP.isEmpty ? vpnService.liveStatus.secondaryIface : vpnService.liveStatus.secondaryTunnelIP
+                            guard !copyVal.isEmpty else { return }
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(copyVal, forType: .string)
+                            vpnService.setFeedback("Copied V2 IP: \(copyVal)")
+                        } label: {
+                            Text(v2Text)
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.purple.opacity(0.24)))
+                                .foregroundStyle(.purple)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help("VPN 2 (\(vpnService.liveStatus.secondaryIface)) tunnel IP (click to copy)")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1574,7 +1600,9 @@ struct VPNConfigWindowView: View {
     private func secondaryTrafficFlowCard(secondaryActive: Bool, secondaryCount: Int) -> some View {
         let statusColor: Color = secondaryActive ? .purple : .orange
         let statusText: String = secondaryActive
-            ? vpnService.liveStatus.secondaryLabel
+            ? (vpnService.liveStatus.secondaryTunnelIP.isEmpty
+                ? vpnService.liveStatus.secondaryLabel
+                : "\(vpnService.liveStatus.secondaryLabel) · \(vpnService.liveStatus.secondaryIface) (\(vpnService.liveStatus.secondaryTunnelIP))")
             : (secondaryCount > 0 ? "Offline → falls back to VPN 1" : "No VPN 2 connected")
         let enabledSecCount: Int = vpnService.store.secondaryRules.filter(\.enabled).count
 
@@ -1607,7 +1635,7 @@ struct VPNConfigWindowView: View {
                     destination: "VPN 2",
                     color: .purple
                 )
-                Text("Overrides broader Bypass rules")
+                Text("Always beats VPN 1 Bypass rules")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.white.opacity(0.42))
                     .lineLimit(1)

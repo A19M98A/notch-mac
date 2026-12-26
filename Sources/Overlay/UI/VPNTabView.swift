@@ -48,17 +48,24 @@ struct VPNTabView: View {
                         }
 
                         if vpnService.liveStatus.secondaryConnected {
-                            Text("+ V2")
+                            let v2Badge: String = vpnService.liveStatus.secondaryTunnelIP.isEmpty
+                                ? "+ V2"
+                                : "+ V2 \(vpnService.liveStatus.secondaryTunnelIP)"
+                            Text(v2Badge)
                                 .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(Color.purple.opacity(0.24)))
                                 .foregroundStyle(.purple)
+                                .lineLimit(1)
                         }
                     }
 
                     HStack(spacing: 5) {
-                        Text("\(vpnService.store.mode.shortTitle) · \(vpnService.activeRules.filter { $0.enabled }.count) rules\(vpnService.store.autoReconnectEnabled ? " · Watchdog ON" : "")")
+                        let ipPrefix: String = vpnService.liveStatus.primaryPublicIP.isEmpty
+                            ? ""
+                            : "\(vpnService.liveStatus.primaryPublicIP) · "
+                        Text("\(ipPrefix)\(vpnService.store.mode.shortTitle) · \(vpnService.activeRules.filter { $0.enabled }.count) rules\(vpnService.store.autoReconnectEnabled ? " · Watchdog ON" : "")")
                             .font(.system(size: 10))
                             .foregroundStyle(.white.opacity(0.5))
                             .lineLimit(1)

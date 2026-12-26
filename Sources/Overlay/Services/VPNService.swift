@@ -11,6 +11,8 @@ struct VPNLiveStatus: Equatable {
     var activeServiceName: String? = nil
     var activePID: Int? = nil
     var iface: String = ""
+    var primaryTunnelIP: String = ""
+    var primaryPublicIP: String = ""
 
     // Dual Simultaneous VPN (Secondary VPN #2)
     var secondaryConnected: Bool = false
@@ -18,6 +20,7 @@ struct VPNLiveStatus: Equatable {
     var secondaryLabel: String = ""
     var secondaryKind: String = "none" // "sing-box-mux" | "openconnect" | "none"
     var secondaryIface: String = ""
+    var secondaryTunnelIP: String = ""
 }
 
 private struct ActiveVPNSession: Codable {
@@ -120,7 +123,7 @@ final class VPNService: ObservableObject {
               let content = try? String(contentsOfFile: helperPath, encoding: .utf8) else {
             return false
         }
-        return content.contains("# overlay-vpn-core v5")
+        return content.contains("# overlay-vpn-core v6")
     }
 
     func installPasswordlessHelper(completion: @escaping (Bool, String) -> Void) {
@@ -187,6 +190,8 @@ case "${reason:-}" in
     MTU="${INTERNAL_IP4_MTU:-1350}"
     if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
       ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+      route -n delete -ifscope "$TUNDEV" default >/dev/null 2>&1 || true
+      route -n add -ifscope "$TUNDEV" default -interface "$TUNDEV" >/dev/null 2>&1 || true
     fi
     LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
     if [ -n "$LAN_GW" ] && [ -n "${VPNGATEWAY:-}" ]; then
@@ -200,7 +205,7 @@ exit 0
 
     private static let embeddedVPNCoreScript = #"""
 #!/usr/bin/env bash
-# overlay-vpn-core v5
+# overlay-vpn-core v6
 set -euo pipefail
 CMD="${1:-}"
 shift || true
@@ -268,6 +273,8 @@ case "${reason:-}" in
     MTU="${INTERNAL_IP4_MTU:-1350}"
     if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
       ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+      route -n delete -ifscope "$TUNDEV" default >/dev/null 2>&1 || true
+      route -n add -ifscope "$TUNDEV" default -interface "$TUNDEV" >/dev/null 2>&1 || true
     fi
     LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
     if [ -n "$LAN_GW" ] && [ -n "${VPNGATEWAY:-}" ]; then
@@ -524,6 +531,7 @@ esac
                 let matchedName = self.store.servers.first(where: { $0.id == resolvedID })?.displayName
                 status.providerLabel = matchedName ?? savedSession?.serverName ?? "sing-box"
                 status.iface = tunnelIface
+                status.primaryTunnelIP = Self.ipv4Address(forInterface: tunnelIface)
 
                 // Restore Secondary VPN (#2) status across restarts
                 if let secID = savedSession?.secondaryServerID,
@@ -532,11 +540,13 @@ esac
                     let secServer = self.store.servers.first(where: { $0.id == secID })
                     if secKind == "openconnect" {
                         if ocPID != nil {
+                            let secIface = Self.detectNonSingBoxTunnelInterface()
                             status.secondaryConnected = true
                             status.secondaryServerID = secID
                             status.secondaryLabel = secServer?.displayName ?? savedSession?.secondaryServerName ?? "VPN 2"
                             status.secondaryKind = "openconnect"
-                            status.secondaryIface = Self.detectNonSingBoxTunnelInterface()
+                            status.secondaryIface = secIface
+                            status.secondaryTunnelIP = Self.ipv4Address(forInterface: secIface)
                         }
                     } else if secKind == "sing-box-mux" {
                         status.secondaryConnected = true
@@ -544,6 +554,7 @@ esac
                         status.secondaryLabel = secServer?.displayName ?? savedSession?.secondaryServerName ?? "VPN 2"
                         status.secondaryKind = "sing-box-mux"
                         status.secondaryIface = tunnelIface
+                        status.secondaryTunnelIP = Self.ipv4Address(forInterface: tunnelIface)
                     }
                 }
             } else if let pid = ocPID {
@@ -555,6 +566,7 @@ esac
                 let matchedName = self.store.servers.first(where: { $0.id == resolvedID })?.displayName
                 status.providerLabel = matchedName ?? savedSession?.serverName ?? "OpenConnect"
                 status.iface = tunnelIface
+                status.primaryTunnelIP = Self.ipv4Address(forInterface: tunnelIface)
             } else if let ne = connectedNE {
                 status.connected = true
                 status.providerKind = "systemVPN"
@@ -562,6 +574,7 @@ esac
                 status.activeServerID = ne.id
                 status.providerLabel = ne.displayName
                 status.iface = tunnelIface
+                status.primaryTunnelIP = Self.ipv4Address(forInterface: tunnelIface)
             } else if savedSession != nil {
                 self.clearActiveSession()
             }
@@ -570,18 +583,28 @@ esac
                 if self.systemVPNs != neList {
                     self.systemVPNs = neList
                 }
-                if self.liveStatus != status {
-                    let wasConnected = self.liveStatus.connected
+                let prev = self.liveStatus
+                let samePrimary = prev.connected && status.connected && prev.activeServerID == status.activeServerID && prev.iface == status.iface
+                if samePrimary {
+                    status.primaryPublicIP = prev.primaryPublicIP
+                }
+                if prev != status {
+                    let wasConnected = prev.connected
                     self.liveStatus = status
                     if !status.connected {
                         self.connectionHealth = .idle
                         self.consecutiveHealthFailures = 0
-                    } else if !wasConnected {
+                    } else if !wasConnected || !samePrimary {
+                        self.fetchPublicIP()
                         // Run an initial real tunnel check shortly after connecting
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self = self] in
                             self?.checkConnectionHealth(autoRestartOnFailure: false)
                         }
+                    } else if status.primaryPublicIP.isEmpty {
+                        self.fetchPublicIP()
                     }
+                } else if status.connected && status.primaryPublicIP.isEmpty {
+                    self.fetchPublicIP()
                 }
                 if status.connected, let activeID = status.activeServerID, self.store.selectedServerID != activeID {
                     self.store.selectedServerID = activeID
@@ -2360,6 +2383,51 @@ esac
             }
         }
         return nil
+    }
+
+    /// Returns the IPv4 address assigned to a specific network interface (e.g. `utun5` -> `172.29.240.6`).
+    private static func ipv4Address(forInterface targetName: String) -> String {
+        guard !targetName.isEmpty else { return "" }
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else { return "" }
+        defer { freeifaddrs(firstAddr) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let addr = cursor {
+            if let namePtr = addr.pointee.ifa_name,
+               let sa = addr.pointee.ifa_addr,
+               Int32(sa.pointee.sa_family) == AF_INET,
+               String(cString: namePtr) == targetName {
+                var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    return String(cString: hostBuffer)
+                }
+            }
+            cursor = addr.pointee.ifa_next
+        }
+        return ""
+    }
+
+    private var isFetchingPublicIP: Bool = false
+
+    func fetchPublicIP() {
+        guard liveStatus.connected, !isFetchingPublicIP else { return }
+        isFetchingPublicIP = true
+        let expectedServerID = liveStatus.activeServerID
+        let url = URL(string: "https://api.ipify.org")!
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        req.setValue("NotchPulse", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self else { return }
+            let ip = data.flatMap { String(data: $0, encoding: .utf8) }?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isIPv4 = ip.split(separator: ".").count == 4 && ip.allSatisfy { $0.isNumber || $0 == "." }
+            DispatchQueue.main.async {
+                self.isFetchingPublicIP = false
+                if isIPv4 && self.liveStatus.connected && self.liveStatus.activeServerID == expectedServerID {
+                    self.liveStatus.primaryPublicIP = ip
+                }
+            }
+        }.resume()
     }
 
     /// Finds an active non-sing-box IPv4 `utun*` interface (e.g. OpenConnect / FortiClient).
