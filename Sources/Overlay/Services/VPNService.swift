@@ -1260,6 +1260,47 @@ esac
         setFeedback("Added \(added) SDR subnets for \(pop.code)")
     }
 
+    @discardableResult
+    func addAllMissingSDRRules(from pops: [SDRPop]) -> Int {
+        var existing = Set(activeRules.map { Self.normalizeRuleTarget($0.target).lowercased() })
+        var added = 0
+        for pop in pops {
+            for cidr in pop.cidrs {
+                let key = cidr.lowercased()
+                if !existing.contains(key) {
+                    let rule = VPNRule(target: cidr, type: .ipCidr, label: "dota2 relay \(pop.label)")
+                    if store.mode == .vpnDefault {
+                        store.bypassRules.append(rule)
+                    } else {
+                        store.vpnRules.append(rule)
+                    }
+                    existing.insert(key)
+                    added += 1
+                }
+            }
+        }
+        if added > 0 {
+            if liveStatus.connected { hasPendingRuleChanges = true }
+            saveStore()
+            setFeedback("Synced \(added) missing Dota 2 SDR subnet\(added == 1 ? "" : "s")")
+        } else {
+            setFeedback("All Dota 2 SDR relays are already up to date")
+        }
+        return added
+    }
+
+    func syncAllSteamSDRRules() {
+        setFeedback("Fetching live Dota 2 / Steam SDR relays…")
+        VPNRuleServices.fetchSteamSDR { [weak self] pops, err in
+            guard let self else { return }
+            if let err, pops.isEmpty {
+                self.setFeedback(err, isError: true)
+                return
+            }
+            self.addAllMissingSDRRules(from: pops)
+        }
+    }
+
     func toggleRule(_ rule: VPNRule) {
         if store.mode == .vpnDefault {
             if let idx = store.bypassRules.firstIndex(where: { $0.id == rule.id }) {
