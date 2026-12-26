@@ -1529,6 +1529,12 @@ struct VPNConfigWindowView: View {
                     }
 
                     Button {
+                        vpnService.syncAllSteamSDRRules()
+                    } label: {
+                        Label("Sync All Dota 2 Relays (Auto)", systemImage: "arrow.triangle.2.circlepath")
+                    }
+
+                    Button {
                         showSDRSheet = true
                         isLoadingSDR = true
                         VPNRuleServices.fetchSteamSDR { pops, err in
@@ -2207,8 +2213,13 @@ struct VPNConfigWindowView: View {
     }
 
     private var sdrPickerSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
+        let existingCIDRs = Set(vpnService.activeRules.map { $0.target.lowercased() })
+        let missingCount = sdrPops.reduce(0) { sum, pop in
+            sum + pop.cidrs.filter { !existingCIDRs.contains($0.lowercased()) }.count
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Valve Steam SDR Relays (Dota 2 / CS2)")
                         .font(.system(size: 15, weight: .bold))
@@ -2217,6 +2228,13 @@ struct VPNConfigWindowView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if !isLoadingSDR && missingCount > 0 {
+                    Button("Add All Missing (\(missingCount))") {
+                        vpnService.addAllMissingSDRRules(from: sdrPops)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
                 Button("Done") { showSDRSheet = false }
             }
 
@@ -2231,6 +2249,7 @@ struct VPNConfigWindowView: View {
                 ScrollView {
                     VStack(spacing: 6) {
                         ForEach(sdrPops) { pop in
+                            let popMissing = pop.cidrs.filter { !existingCIDRs.contains($0.lowercased()) }.count
                             HStack {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(pop.label)
@@ -2240,11 +2259,17 @@ struct VPNConfigWindowView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Button("Add") {
-                                    vpnService.addSDRPopRules(pop)
+                                if popMissing == 0 {
+                                    Label("Added", systemImage: "checkmark.circle.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(.green)
+                                } else {
+                                    Button("Add (\(popMissing))") {
+                                        vpnService.addSDRPopRules(pop)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
@@ -2255,7 +2280,7 @@ struct VPNConfigWindowView: View {
             }
         }
         .padding(16)
-        .frame(width: 400, height: 420)
+        .frame(width: 440, height: 440)
         .preferredColorScheme(.dark)
     }
 
