@@ -582,6 +582,91 @@ enum VPNURIParser {
         ]
     }
 
+    /// Generates a lightweight sing-box Kill-Switch guard config used while VPN is disconnected:
+    /// normal traffic passes directly, while protected domains/patterns/IPs are rejected at DNS & route layers.
+    static func buildKillSwitchConfig(rules: [VPNRule], logPath: String) -> [String: Any] {
+        var suffixes: [String] = []
+        var keywords: [String] = []
+        var regexes: [String] = []
+        var cidrs: [String] = []
+
+        for rule in rules where rule.enabled {
+            let t = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            if rule.type == .service || t.lowercased().hasPrefix("service:") {
+                let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
+                cidrs.append(contentsOf: VPNRuleServices.cachedRanges(for: key))
+            } else if rule.type == .ipCidr {
+                cidrs.append(t.contains("/") ? t : "\(t)/32")
+            } else if let matcher = SingBoxDomainMatcher.compile(target: t, type: rule.type) {
+                switch matcher {
+                case .suffix(let s): suffixes.append(s)
+                case .keyword(let kw): keywords.append(kw)
+                case .regex(let rx): regexes.append(rx)
+                }
+            }
+        }
+
+        var dnsRules: [[String: Any]] = []
+        var routeRules: [[String: Any]] = [
+            ["action": "sniff"],
+            ["protocol": "dns", "action": "hijack-dns"],
+            ["port": 53, "action": "hijack-dns"]
+        ]
+
+        if !suffixes.isEmpty {
+            let uniq = Array(Set(suffixes)).sorted()
+            dnsRules.append(["domain_suffix": uniq, "action": "reject"])
+            routeRules.append(["domain_suffix": uniq, "action": "reject"])
+        }
+        if !regexes.isEmpty {
+            let uniq = Array(Set(regexes)).sorted()
+            dnsRules.append(["domain_regex": uniq, "action": "reject"])
+            routeRules.append(["domain_regex": uniq, "action": "reject"])
+        }
+        if !keywords.isEmpty {
+            let uniq = Array(Set(keywords)).sorted()
+            dnsRules.append(["domain_keyword": uniq, "action": "reject"])
+            routeRules.append(["domain_keyword": uniq, "action": "reject"])
+        }
+        if !cidrs.isEmpty {
+            let uniq = Array(Set(cidrs)).sorted()
+            routeRules.append(["ip_cidr": uniq, "action": "reject"])
+        }
+
+        return [
+            "log": [
+                "level": "info",
+                "output": logPath
+            ],
+            "dns": [
+                "servers": [
+                    ["tag": "local", "type": "local"]
+                ],
+                "rules": dnsRules,
+                "final": "local"
+            ],
+            "inbounds": [
+                [
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": ["172.19.0.1/30"],
+                    "auto_route": true,
+                    "strict_route": false
+                ]
+            ],
+            "outbounds": [
+                ["type": "direct", "tag": "direct"]
+            ],
+            "route": [
+                "auto_detect_interface": true,
+                "default_domain_resolver": ["server": "local"],
+                "final": "direct",
+                "rules": routeRules
+            ]
+        ]
+    }
+
     private static func buildOutbound(for s: VPNServerConfig) -> [String: Any] {
         var out: [String: Any] = [
             "server": s.address,

@@ -82,6 +82,7 @@ struct VPNConfigWindowView: View {
     @State private var sdrPops: [SDRPop] = []
     @State private var isLoadingSDR: Bool = false
     @State private var showResetNetworkAlert: Bool = false
+    @State private var newKillSwitchTarget: String = ""
     #if STANDALONE_VPN
     @StateObject private var updateService = UpdateService()
     #endif
@@ -1696,6 +1697,9 @@ struct VPNConfigWindowView: View {
     private var settingsView: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 12) {
+                autoConnectCard
+                killSwitchCard
+
                 // Connection Health Watchdog & Network Recovery
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -1933,6 +1937,201 @@ struct VPNConfigWindowView: View {
             }
             .padding(.horizontal, 18)
         }
+    }
+
+    private var autoConnectCard: some View {
+        let primaryName = vpnService.selectedServer?.displayName ?? "selected server"
+        let secondaryName = vpnService.secondaryServer?.displayName
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Auto-Connect & Startup")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.88))
+                Spacer()
+            }
+
+            Toggle(isOn: Binding(
+                get: { vpnService.store.autoConnectOnLaunch },
+                set: { vpnService.setAutoConnectOnLaunch($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-Connect VPN on App Launch")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("Automatically connects \(primaryName) when the app starts.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.48))
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if vpnService.store.autoConnectOnLaunch, let secondaryName {
+                Toggle(isOn: Binding(
+                    get: { vpnService.store.autoConnectSecondary },
+                    set: { vpnService.setAutoConnectSecondary($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Also Connect VPN 2 (\(secondaryName))")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                        Text("Starts Dual VPN automatically right after VPN 1 connects.")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            #if STANDALONE_VPN
+            Toggle(isOn: Binding(
+                get: { vpnService.isStandaloneLaunchAtLoginEnabled },
+                set: { vpnService.setStandaloneLaunchAtLogin($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Launch v2v at Login")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("Opens v2v automatically when you sign in to macOS.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.48))
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            #endif
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
+    }
+
+    private var killSwitchCard: some View {
+        let enabled = vpnService.store.killSwitchEnabled
+        let armed = vpnService.isKillSwitchActive
+        let badgeText: String = armed ? "ARMED" : (enabled ? "STANDBY" : "OFF")
+        let badgeColor: Color = armed ? .red : (enabled ? .green : .white.opacity(0.45))
+        let rules = vpnService.store.killSwitchRules
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Kill Switch on Disconnect")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.88))
+                Spacer()
+                Text(badgeText)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(badgeColor.opacity(0.20)))
+                    .foregroundStyle(badgeColor)
+            }
+
+            Toggle(isOn: Binding(
+                get: { vpnService.store.killSwitchEnabled },
+                set: { vpnService.setKillSwitch(enabled: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Block Protected URLs When Disconnected")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("Blocks resolution and connections for listed domains/IPs when VPN is off, and pops up an alert if an app tries to access them.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.48))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            HStack(spacing: 6) {
+                TextField("openai.com, *.google.com, or IP/CIDR", text: $newKillSwitchTarget)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .onSubmit {
+                        let res = vpnService.addKillSwitchRuleResult(target: newKillSwitchTarget)
+                        if case .added = res { newKillSwitchTarget = "" }
+                    }
+
+                Button {
+                    let res = vpnService.addKillSwitchRuleResult(target: newKillSwitchTarget)
+                    if case .added = res { newKillSwitchTarget = "" }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9, weight: .heavy))
+                        Text("Add")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.red.opacity(newKillSwitchTarget.trimmingCharacters(in: .whitespaces).isEmpty ? 0.16 : 0.78)))
+                    .foregroundStyle(.white)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(newKillSwitchTarget.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.45)))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.09), lineWidth: 1))
+
+            if rules.isEmpty {
+                Text("No protected URLs yet. Add domains like openai.com or *.claude.ai to block them whenever VPN disconnects.")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.white.opacity(0.42))
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(rules) { rule in
+                        killSwitchRuleRow(rule)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 14).fill(armed ? Color.red.opacity(0.07) : Color.white.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(armed ? Color.red.opacity(0.28) : Color.clear, lineWidth: 1))
+    }
+
+    private func killSwitchRuleRow(_ rule: VPNRule) -> some View {
+        HStack(spacing: 7) {
+            Text(rule.type.shortLabel)
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .frame(width: 30, height: 18)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.red.opacity(rule.enabled ? 0.20 : 0.08)))
+                .foregroundStyle(rule.enabled ? .red : .white.opacity(0.4))
+
+            Text(rule.target)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(rule.enabled ? .white.opacity(0.92) : .white.opacity(0.38))
+                .lineLimit(1)
+
+            Spacer()
+
+            Toggle("", isOn: Binding(
+                get: { rule.enabled },
+                set: { _ in vpnService.toggleKillSwitchRule(rule) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .labelsHidden()
+
+            Button {
+                vpnService.deleteKillSwitchRule(rule)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.red.opacity(0.75))
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.035)))
     }
 
     #if STANDALONE_VPN

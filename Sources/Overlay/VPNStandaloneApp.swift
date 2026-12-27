@@ -2,6 +2,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import UserNotifications
 
 enum VPNStandaloneMain {
     static func main() {
@@ -94,6 +95,35 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                 self?.updateStatusIcon()
             }
             .store(in: &cancellables)
+
+        vpnService.$isKillSwitchActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateStatusIcon()
+            }
+            .store(in: &cancellables)
+
+        vpnService.$killSwitchBlockedEvent
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { event in
+                Self.postKillSwitchNotification(domain: event.domain)
+            }
+            .store(in: &cancellables)
+
+        if Bundle.main.bundleIdentifier != nil {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+    }
+
+    private static func postKillSwitchNotification(domain: String) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "v2v Kill Switch Blocked"
+        content.body = "\(domain) was blocked because VPN is disconnected."
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "v2v-ks-\(domain)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req) { _ in }
     }
 
     private func updateStatusIcon() {
@@ -107,6 +137,9 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         } else if st.connected {
             symbolName = "lock.shield.fill"
             tint = .systemGreen
+        } else if vpnService.isKillSwitchActive {
+            symbolName = "exclamationmark.shield.fill"
+            tint = .systemRed
         } else {
             symbolName = "lock.open.fill"
             tint = .labelColor
@@ -114,7 +147,7 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "v2v")?
             .withSymbolConfiguration(cfg)
-        if st.connected {
+        if st.connected || vpnService.isKillSwitchActive {
             img?.isTemplate = false
             button.contentTintColor = tint
         } else {
@@ -124,7 +157,7 @@ final class VPNStandaloneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         button.image = img
         button.toolTip = st.connected
             ? (st.secondaryConnected ? "v2v · V1: \(st.providerLabel) · V2: \(st.secondaryLabel)" : "v2v · Connected: \(st.providerLabel)")
-            : "v2v (Disconnected)"
+            : (vpnService.isKillSwitchActive ? "v2v (Kill Switch ARMED)" : "v2v (Disconnected)")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

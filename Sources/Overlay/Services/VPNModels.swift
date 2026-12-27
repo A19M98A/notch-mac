@@ -511,6 +511,10 @@ struct VPNStoreData: Codable {
     var secondaryServerID: String? = nil
     var autoReconnectEnabled: Bool = false
     var healthCheckIntervalSeconds: Int = 20
+    var killSwitchEnabled: Bool = false
+    var killSwitchRules: [VPNRule] = []
+    var autoConnectOnLaunch: Bool = false
+    var autoConnectSecondary: Bool = false
 
     init() {}
 
@@ -526,5 +530,9 @@ struct VPNStoreData: Codable {
         secondaryServerID = try c.decodeIfPresent(String.self, forKey: .secondaryServerID)
         autoReconnectEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReconnectEnabled) ?? false
         healthCheckIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .healthCheckIntervalSeconds) ?? 20
+        killSwitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .killSwitchEnabled) ?? false
+        killSwitchRules = try c.decodeIfPresent([VPNRule].self, forKey: .killSwitchRules) ?? []
+        autoConnectOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoConnectOnLaunch) ?? false
+        autoConnectSecondary = try c.decodeIfPresent(Bool.self, forKey: .autoConnectSecondary) ?? false
     }
 }

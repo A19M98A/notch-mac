@@ -53,11 +53,18 @@ final class VPNService: ObservableObject {
     @Published var connectionHealth: VPNConnectionHealth = .idle
     @Published var lastHealthCheckAt: Date? = nil
     @Published var isResettingNetwork: Bool = false
+    @Published var isKillSwitchActive: Bool = false
+    @Published var killSwitchBlockedEvent: (domain: String, at: Date)? = nil
     @Published var feedbackMessage: String? = nil
     @Published var feedbackIsError: Bool = false
 
     private var pollTimer: Timer?
     private var healthTimer: Timer?
+    private var killSwitchLogTimer: Timer?
+    private var killSwitchLogOffset: UInt64 = 0
+    private var lastKillSwitchAlertAt: [String: Date] = [:]
+    private var pendingAutoConnectSecondary: Bool = false
+    private var autoConnectAttempted: Bool = false
     private var isHealthCheckInFlight: Bool = false
     private var consecutiveHealthFailures: Int = 0
     private var lastAutoRestartAt: Date = .distantPast
@@ -73,6 +80,9 @@ final class VPNService: ObservableObject {
     var activeSessionURL: URL { URL(fileURLWithPath: "\(configDir)/active_session.json") }
     var singBoxConfigURL: URL { URL(fileURLWithPath: "\(configDir)/sing-box.json") }
     var singBoxPIDFile: String { "\(configDir)/sing-box.pid" }
+    var killSwitchConfigURL: URL { URL(fileURLWithPath: "\(configDir)/killswitch.json") }
+    var killSwitchPIDFile: String { "\(configDir)/killswitch.pid" }
+    var killSwitchLogPath: String { "\(configDir)/killswitch.log" }
     var openConnectPIDFile: String { "\(configDir)/openconnect.pid" }
     var ocRoutesFile: String { "\(configDir)/oc_routes.txt" }
     var ocAppliedRoutesFile: String { "\(configDir)/oc_applied_routes.txt" }
@@ -123,7 +133,7 @@ final class VPNService: ObservableObject {
               let content = try? String(contentsOfFile: helperPath, encoding: .utf8) else {
             return false
         }
-        return content.contains("# overlay-vpn-core v6")
+        return content.contains("# overlay-vpn-core v7")
     }
 
     func installPasswordlessHelper(completion: @escaping (Bool, String) -> Void) {
@@ -205,7 +215,7 @@ exit 0
 
     private static let embeddedVPNCoreScript = #"""
 #!/usr/bin/env bash
-# overlay-vpn-core v6
+# overlay-vpn-core v7
 set -euo pipefail
 CMD="${1:-}"
 shift || true
@@ -217,6 +227,7 @@ case "$CMD" in
             [ -n "$OLD_PID" ] && kill -TERM "$OLD_PID" 2>/dev/null || true
             rm -f "$PID_FILE"
         fi
+        pkill -TERM -f "killswitch.json" 2>/dev/null || true
         "$BIN" check -c "$CFG"
         trap '' HUP
         "$BIN" run -c "$CFG" >> "$LOG_FILE" 2>&1 < /dev/null &
@@ -398,11 +409,16 @@ esac
         }
         pollTimer?.tolerance = 1.5
         syncHealthWatchdogTimer()
+        // Check if Kill Switch should arm on startup or auto-connect VPN on launch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.maybeAutoConnectOnLaunch()
+        }
     }
 
     deinit {
         pollTimer?.invalidate()
         healthTimer?.invalidate()
+        killSwitchLogTimer?.invalidate()
     }
 
     // MARK: - Persistence
@@ -516,7 +532,8 @@ esac
             let tunnelIface = Self.detectActiveIPv4TunnelInterface()
             let hasActiveTunnel = !tunnelIface.isEmpty
             let neList = self.querySystemVPNs()
-            let sbPID = self.findRunningPID(pidFile: self.singBoxPIDFile, processMatch: "sing-box", allowSubprocessFallback: hasActiveTunnel)
+            let sbPID = self.findRunningPID(pidFile: self.singBoxPIDFile, processMatch: "sing-box", allowSubprocessFallback: false)
+            let ksPID = self.findRunningPID(pidFile: self.killSwitchPIDFile, processMatch: "killswitch.json", allowSubprocessFallback: false)
             let ocPID = self.findRunningPID(pidFile: self.openConnectPIDFile, processMatch: "openconnect", allowSubprocessFallback: hasActiveTunnel)
             let connectedNE = neList.first(where: { $0.extraArgs == "Connected" })
             let savedSession = self.loadActiveSession()
@@ -583,6 +600,11 @@ esac
                 if self.systemVPNs != neList {
                     self.systemVPNs = neList
                 }
+                let ksRunning = (ksPID != nil) && !status.connected
+                if self.isKillSwitchActive != ksRunning {
+                    self.isKillSwitchActive = ksRunning
+                    self.syncKillSwitchLogWatcher()
+                }
                 let prev = self.liveStatus
                 let samePrimary = prev.connected && status.connected && prev.activeServerID == status.activeServerID && prev.iface == status.iface
                 if samePrimary {
@@ -594,8 +616,25 @@ esac
                     if !status.connected {
                         self.connectionHealth = .idle
                         self.consecutiveHealthFailures = 0
+                        if wasConnected {
+                            self.armKillSwitchIfNeeded()
+                        }
                     } else if !wasConnected || !samePrimary {
+                        self.isKillSwitchActive = false
+                        self.syncKillSwitchLogWatcher()
                         self.fetchPublicIP()
+                        // Auto-connect VPN 2 if launch auto-connect requested it
+                        if self.pendingAutoConnectSecondary {
+                            self.pendingAutoConnectSecondary = false
+                            if let secID = self.store.secondaryServerID,
+                               let sec = self.allServers.first(where: { $0.id == secID }),
+                               !status.secondaryConnected,
+                               sec.id != status.activeServerID {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self = self] in
+                                    self?.connectSecondaryServer(sec)
+                                }
+                            }
+                        }
                         // Run an initial real tunnel check shortly after connecting
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self = self] in
                             self?.checkConnectionHealth(autoRestartOnFailure: false)
@@ -628,6 +667,248 @@ esac
     var secondaryServer: VPNServerConfig? {
         guard let id = liveStatus.secondaryServerID ?? store.secondaryServerID else { return nil }
         return allServers.first(where: { $0.id == id })
+    }
+
+    // MARK: - Auto-Connect on Launch & Launch at Login (v2v)
+
+    func setAutoConnectOnLaunch(_ enabled: Bool) {
+        store.autoConnectOnLaunch = enabled
+        saveStore()
+        setFeedback(enabled ? "Auto-connect on launch enabled" : "Auto-connect on launch disabled")
+    }
+
+    func setAutoConnectSecondary(_ enabled: Bool) {
+        store.autoConnectSecondary = enabled
+        saveStore()
+    }
+
+    private func maybeAutoConnectOnLaunch() {
+        guard !autoConnectAttempted else { return }
+        autoConnectAttempted = true
+        if store.autoConnectOnLaunch && !liveStatus.connected && !isBusy {
+            if let srv = selectedServer {
+                if store.autoConnectSecondary && store.secondaryServerID != nil {
+                    pendingAutoConnectSecondary = true
+                }
+                setFeedback("Auto-connecting to \(srv.displayName)…")
+                connectServer(srv)
+                return
+            }
+        }
+        // If not auto-connecting and VPN is off, ensure Kill Switch guard is armed if enabled
+        if !liveStatus.connected {
+            armKillSwitchIfNeeded()
+        }
+    }
+
+    #if STANDALONE_VPN
+    var isStandaloneLaunchAtLoginEnabled: Bool {
+        let plistPath = "\(homeDir)/Library/LaunchAgents/com.amin.v2v.plist"
+        return fm.fileExists(atPath: plistPath)
+    }
+
+    func setStandaloneLaunchAtLogin(_ enabled: Bool) {
+        let agentsDir = "\(homeDir)/Library/LaunchAgents"
+        let plistPath = "\(agentsDir)/com.amin.v2v.plist"
+        objectWillChange.send()
+        if !enabled {
+            try? fm.removeItem(atPath: plistPath)
+            setFeedback("v2v Launch at Login disabled")
+            return
+        }
+        try? fm.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
+        let execPath = Bundle.main.executablePath ?? "/Applications/v2v.app/Contents/MacOS/v2v"
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>com.amin.v2v</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(execPath)</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+        </dict>
+        </plist>
+        """
+        try? plist.write(toFile: plistPath, atomically: true, encoding: .utf8)
+        setFeedback("v2v will launch automatically at login")
+    }
+    #endif
+
+    // MARK: - Kill Switch on Disconnect (Domain/Pattern/IP Block + Popup Alert)
+
+    func setKillSwitch(enabled: Bool) {
+        store.killSwitchEnabled = enabled
+        saveStore()
+        if enabled {
+            if !liveStatus.connected {
+                armKillSwitchIfNeeded()
+            } else {
+                setFeedback("Kill Switch ready — will arm on disconnect")
+            }
+        } else {
+            disarmKillSwitch()
+        }
+    }
+
+    func addKillSwitchRuleResult(target: String, type: VPNRuleType? = nil) -> RuleAddResult {
+        let cleaned = Self.normalizeRuleTarget(target)
+        guard !cleaned.isEmpty else { return .invalid }
+        let key = cleaned.lowercased()
+        if let existing = store.killSwitchRules.first(where: { Self.normalizeRuleTarget($0.target).lowercased() == key }) {
+            setFeedback("Already in Kill Switch: \(existing.target)", isError: true)
+            return .duplicate(existing)
+        }
+        let resolvedType: VPNRuleType
+        if let type {
+            resolvedType = (type == .domain && Self.detectRuleType(for: cleaned) == .pattern) ? .pattern : type
+        } else {
+            resolvedType = Self.detectRuleType(for: cleaned)
+        }
+        let rule = VPNRule(target: cleaned, type: resolvedType, label: "Kill Switch", routeTarget: .direct)
+        store.killSwitchRules.append(rule)
+        saveStore()
+        setFeedback("Kill Switch added: \(cleaned)")
+        if store.killSwitchEnabled && !liveStatus.connected {
+            armKillSwitchIfNeeded()
+        }
+        return .added(rule)
+    }
+
+    func toggleKillSwitchRule(_ rule: VPNRule) {
+        if let idx = store.killSwitchRules.firstIndex(where: { $0.id == rule.id }) {
+            store.killSwitchRules[idx].enabled.toggle()
+            saveStore()
+            if store.killSwitchEnabled && !liveStatus.connected {
+                armKillSwitchIfNeeded()
+            }
+        }
+    }
+
+    func deleteKillSwitchRule(_ rule: VPNRule) {
+        store.killSwitchRules.removeAll { $0.id == rule.id }
+        saveStore()
+        if store.killSwitchEnabled && !liveStatus.connected {
+            armKillSwitchIfNeeded()
+        }
+    }
+
+    func armKillSwitchIfNeeded() {
+        let enabledRules = store.killSwitchRules.filter(\.enabled)
+        guard store.killSwitchEnabled, !enabledRules.isEmpty, !liveStatus.connected else {
+            if isKillSwitchActive && (!store.killSwitchEnabled || enabledRules.isEmpty) {
+                disarmKillSwitch()
+            }
+            return
+        }
+        guard let sbBin = singBoxBinaryPath else {
+            setFeedback("Kill Switch requires sing-box (brew install sing-box)", isError: true)
+            return
+        }
+        ensureConfigDir()
+        let cfg = VPNURIParser.buildKillSwitchConfig(rules: enabledRules, logPath: killSwitchLogPath)
+        guard let data = try? JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted]) else { return }
+        do {
+            try data.write(to: killSwitchConfigURL, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: killSwitchConfigURL.path)
+            if !fm.fileExists(atPath: killSwitchLogPath) {
+                fm.createFile(atPath: killSwitchLogPath, contents: Data())
+            }
+            let attrs = try? fm.attributesOfItem(atPath: killSwitchLogPath)
+            killSwitchLogOffset = (attrs?[.size] as? UInt64) ?? 0
+        } catch {
+            return
+        }
+
+        runPrivilegedCoreAction(
+            command: "start-singbox",
+            args: [sbBin, killSwitchConfigURL.path, killSwitchPIDFile, killSwitchLogPath],
+            successMessage: "Kill Switch ARMED (\(enabledRules.count) rule\(enabledRules.count == 1 ? "" : "s") blocked while disconnected)"
+        ) { [weak self] in
+            guard let self else { return }
+            self.isKillSwitchActive = !self.liveStatus.connected
+            self.syncKillSwitchLogWatcher()
+        }
+    }
+
+    func disarmKillSwitch() {
+        killSwitchLogTimer?.invalidate()
+        killSwitchLogTimer = nil
+        let ksPID = findRunningPID(pidFile: killSwitchPIDFile, processMatch: "killswitch.json", allowSubprocessFallback: false)
+        isKillSwitchActive = false
+        guard let pid = ksPID else { return }
+        runPrivilegedCoreAction(
+            command: "stop-pid",
+            args: ["\(pid)", killSwitchPIDFile, ""],
+            successMessage: "Kill Switch disarmed"
+        )
+    }
+
+    private func syncKillSwitchLogWatcher() {
+        killSwitchLogTimer?.invalidate()
+        killSwitchLogTimer = nil
+        guard isKillSwitchActive else { return }
+        let attrs = try? fm.attributesOfItem(atPath: killSwitchLogPath)
+        killSwitchLogOffset = (attrs?[.size] as? UInt64) ?? 0
+        killSwitchLogTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.pollKillSwitchLog()
+        }
+        killSwitchLogTimer?.tolerance = 0.4
+    }
+
+    private func pollKillSwitchLog() {
+        guard isKillSwitchActive, !liveStatus.connected else {
+            killSwitchLogTimer?.invalidate()
+            killSwitchLogTimer = nil
+            return
+        }
+        guard let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: killSwitchLogPath)) else { return }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        if fileSize < killSwitchLogOffset {
+            killSwitchLogOffset = 0
+        }
+        guard fileSize > killSwitchLogOffset else { return }
+        try? fh.seek(toOffset: killSwitchLogOffset)
+        let newData = fh.readDataToEndOfFile()
+        killSwitchLogOffset = fileSize
+        guard let chunk = String(data: newData, encoding: .utf8), !chunk.isEmpty else { return }
+
+        let protectedTargets = store.killSwitchRules.filter(\.enabled).map { $0.target.lowercased() }
+        let now = Date()
+        for line in chunk.split(separator: "\n") {
+            let text = String(line)
+            let lower = text.lowercased()
+            guard lower.contains("reject") else { continue }
+            guard let blockedHost = Self.extractBlockedHost(from: text, protectedTargets: protectedTargets) else { continue }
+            let last = lastKillSwitchAlertAt[blockedHost] ?? .distantPast
+            guard now.timeIntervalSince(last) >= 20.0 else { continue }
+            lastKillSwitchAlertAt[blockedHost] = now
+            killSwitchBlockedEvent = (domain: blockedHost, at: now)
+            setFeedback("Kill Switch blocked \(blockedHost) (VPN disconnected)", isError: true)
+            break
+        }
+    }
+
+    private static func extractBlockedHost(from line: String, protectedTargets: [String]) -> String? {
+        // 1. Prefer explicit target match (clean & human-readable, e.g. `openai.com`)
+        let lower = line.lowercased()
+        for target in protectedTargets {
+            let needle = target.replacingOccurrences(of: "*.", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if !needle.isEmpty && lower.contains(needle) {
+                return needle
+            }
+        }
+        // 2. Fallback: extract host after "to " or "rejected ... "
+        if let range = line.range(of: #"to ([A-Za-z0-9.-]+)(?::\d+)?"#, options: .regularExpression) {
+            let sub = String(line[range]).replacingOccurrences(of: "to ", with: "")
+            return sub.split(separator: ":").first.map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+        }
+        return nil
     }
 
     // MARK: - CRUD for Servers, Subscriptions, and Rules
@@ -2145,7 +2426,11 @@ esac
                 command: "stop-all",
                 args: [singBoxPIDFile, openConnectPIDFile, ocAppliedRoutesFile],
                 successMessage: "Disconnected both VPNs"
-            )
+            ) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self?.armKillSwitchIfNeeded()
+                }
+            }
             return
         }
 
@@ -2155,14 +2440,22 @@ esac
                 command: "stop-pid",
                 args: ["\(pid)", pidFile, ocAppliedRoutesFile],
                 successMessage: "Disconnected"
-            )
+            ) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self?.armKillSwitchIfNeeded()
+                }
+            }
         } else {
             // Fallback: stop any running sing-box / openconnect even if PID wasn't recorded
             runPrivilegedCoreAction(
                 command: "stop-all",
                 args: [singBoxPIDFile, openConnectPIDFile, ocAppliedRoutesFile],
                 successMessage: "Disconnected"
-            )
+            ) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self?.armKillSwitchIfNeeded()
+                }
+            }
         }
     }
 
@@ -2175,6 +2468,10 @@ esac
         clearActiveSession()
         connectionHealth = .idle
         consecutiveHealthFailures = 0
+        isKillSwitchActive = false
+        killSwitchLogTimer?.invalidate()
+        killSwitchLogTimer = nil
+        try? fm.removeItem(atPath: killSwitchPIDFile)
         setFeedback("Killing VPN & resetting macOS network config…")
 
         // Also stop any connected macOS NetworkExtension VPNs first
@@ -2261,7 +2558,7 @@ esac
         switch command {
         case "start-singbox":
             let bin = args[0], cfg = args[1], pidF = args[2], logF = args[3]
-            return "if [ -f \(q(pidF)) ]; then kill $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; \(q(bin)) check -c \(q(cfg)) && (trap '' HUP; \(q(bin)) run -c \(q(cfg)) >> \(q(logF)) 2>&1 < /dev/null & echo $! > \(q(pidF))); dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
+            return "if [ -f \(q(pidF)) ]; then kill $(cat \(q(pidF))) 2>/dev/null || true; rm -f \(q(pidF)); fi; pkill -TERM -f 'killswitch.json' 2>/dev/null || true; \(q(bin)) check -c \(q(cfg)) && (trap '' HUP; \(q(bin)) run -c \(q(cfg)) >> \(q(logF)) 2>&1 < /dev/null & echo $! > \(q(pidF))); dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
         case "start-openconnect":
             let bin = args[0], pidF = args[1], srv = args[2], usr = args[3], pw = args[4], extra = args[5]
             let logF = args.count > 6 ? args[6] : "/tmp/overlay-openconnect.log"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# overlay-vpn-core v6
+# overlay-vpn-core v7
 # Standalone root-owned VPN core helper for Overlay (zero ocpanel/Python dependency).
 # Installed to /usr/local/libexec/overlay-vpn-core.sh (root:wheel, 0755).
 set -euo pipefail
@@ -20,6 +20,8 @@ case "$CMD" in
             fi
             rm -f "$PID_FILE"
         fi
+        # Cleanly stop any Kill-Switch guard sing-box instance sharing tun-in
+        pkill -TERM -f "killswitch.json" 2>/dev/null || true
         "$BIN" check -c "$CFG"
         trap '' HUP
         "$BIN" run -c "$CFG" >> "$LOG_FILE" 2>&1 < /dev/null &
