@@ -313,6 +313,22 @@ final class AppState: ObservableObject {
             }
             .store(in: &cancellables)
 
+        vpnService.$killSwitchBlockedEvent
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] event in
+                guard let self, self.alertsBaselineReady else { return }
+                self.notificationService.postAppAlert(
+                    title: "Kill Switch Blocked",
+                    body: "\(event.domain) was blocked — VPN is disconnected",
+                    sfSymbol: "exclamationmark.shield.fill",
+                    severity: .critical,
+                    compact: false,
+                    dedupeID: "ks-blocked-\(event.domain)"
+                )
+            }
+            .store(in: &cancellables)
+
         pairPlayService.$isActive
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
