@@ -380,7 +380,7 @@ enum VPNURIParser {
                         vpnCIDREntries.append(entry)
                     }
                 }
-            } else if rule.type == .ipCidr {
+            } else if rule.type == .ipCidr && VPNService.isValidIPOrCIDR(t) {
                 let norm = t.contains("/") ? t : "\(t)/32"
                 let entry = CIDREntry(cidr: norm, prefixLen: cidrPrefixLen(norm), target: resolved)
                 if isSecondaryBucket && resolved == .secondary {
@@ -390,7 +390,10 @@ enum VPNURIParser {
                 } else {
                     vpnCIDREntries.append(entry)
                 }
-            } else if let matcher = SingBoxDomainMatcher.compile(target: t, type: rule.type) {
+            } else if let matcher = SingBoxDomainMatcher.compile(
+                target: VPNService.normalizeRuleTarget(t),
+                type: rule.type == .ipCidr ? .domain : rule.type
+            ) {
                 let entry: DomainEntry
                 switch matcher {
                 case .suffix(let s):
@@ -596,9 +599,12 @@ enum VPNURIParser {
             if rule.type == .service || t.lowercased().hasPrefix("service:") {
                 let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
                 cidrs.append(contentsOf: VPNRuleServices.cachedRanges(for: key))
-            } else if rule.type == .ipCidr {
+            } else if rule.type == .ipCidr && VPNService.isValidIPOrCIDR(t) {
                 cidrs.append(t.contains("/") ? t : "\(t)/32")
-            } else if let matcher = SingBoxDomainMatcher.compile(target: t, type: rule.type) {
+            } else if let matcher = SingBoxDomainMatcher.compile(
+                target: VPNService.normalizeRuleTarget(t),
+                type: rule.type == .ipCidr ? .domain : rule.type
+            ) {
                 switch matcher {
                 case .suffix(let s): suffixes.append(s)
                 case .keyword(let kw): keywords.append(kw)
