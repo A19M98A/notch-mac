@@ -1089,6 +1089,20 @@ esac
         saveStore()
     }
 
+    static func isValidIPOrCIDR(_ s: String) -> Bool {
+        let parts = s.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
+        let addr = String(parts[0])
+        guard !addr.isEmpty else { return false }
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        let isV4 = inet_pton(AF_INET, addr, &v4) == 1
+        let isV6 = !isV4 && inet_pton(AF_INET6, addr, &v6) == 1
+        guard isV4 || isV6 else { return false }
+        if parts.count == 1 { return true }
+        guard parts.count == 2, let prefix = Int(parts[1]) else { return false }
+        return isV4 ? (0...32).contains(prefix) : (0...128).contains(prefix)
+    }
+
     static func detectRuleType(for raw: String) -> VPNRuleType {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = s.lowercased()
@@ -1101,7 +1115,7 @@ esac
             return .pattern
         }
         let cleaned = normalizeRuleTarget(s)
-        if !cleaned.isEmpty && (cleaned.contains("/") || cleaned.allSatisfy({ $0.isNumber || $0 == "." || $0 == ":" })) {
+        if !cleaned.isEmpty && isValidIPOrCIDR(cleaned) {
             return .ipCidr
         }
         if !cleaned.isEmpty && !cleaned.contains(".") {
@@ -1131,6 +1145,11 @@ esac
             s = s.replacingOccurrences(of: "^https?://", with: "", options: [.regularExpression, .caseInsensitive])
             if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
             if let q = s.firstIndex(of: "?") { s = String(s[..<q]) }
+        } else if s.contains("/") && !isValidIPOrCIDR(s) {
+            // Host with trailing slash or path (e.g. `pd.gigalib.org/` or `example.com/foo`) -> strip path!
+            if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
+            if let q = s.firstIndex(of: "?") { s = String(s[..<q]) }
+            s = s.trimmingCharacters(in: CharacterSet(charactersIn: "."))
         } else if !s.contains("/") {
             // Domain or IP without path
             s = s.trimmingCharacters(in: CharacterSet(charactersIn: "."))
