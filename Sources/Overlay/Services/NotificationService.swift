@@ -193,10 +193,11 @@ final class NotificationService: ObservableObject {
             if canReadNotificationDB && readNotificationDatabase {
                 bannerSilencer.applyZeroFlashSuppression(canReadDB: true, forceCheck: force) { [weak self] count in
                     guard let self else { return }
-                    if count > 0 {
-                        self.suppressionStatus = .zeroFlashActive(silencedApps: count)
-                    } else {
-                        self.refreshSuppressionStatus()
+                    let next: SystemBannerSilencer.SuppressionStatus = count > 0
+                        ? .zeroFlashActive(silencedApps: count)
+                        : self.computeSuppressionStatus()
+                    if self.suppressionStatus != next {
+                        self.suppressionStatus = next
                     }
                 }
             } else {
@@ -213,17 +214,24 @@ final class NotificationService: ObservableObject {
         }
     }
 
-    func refreshSuppressionStatus() {
+    private func computeSuppressionStatus() -> SystemBannerSilencer.SuppressionStatus {
         if !autoDismissMacBanner {
-            suppressionStatus = .disabled
+            return .disabled
         } else if canReadNotificationDB && readNotificationDatabase && bannerSilencer.backedUpCount > 0 {
-            suppressionStatus = .zeroFlashActive(silencedApps: bannerSilencer.backedUpCount)
+            return .zeroFlashActive(silencedApps: bannerSilencer.backedUpCount)
         } else if canReadNotificationDB && readNotificationDatabase, let err = bannerSilencer.lastWriteError, !err.isEmpty {
-            suppressionStatus = .writeFailed(err)
+            return .writeFailed(err)
         } else if isAccessibilityTrusted {
-            suppressionStatus = .axInterceptorOnly
+            return .axInterceptorOnly
         } else {
-            suppressionStatus = .awaitingPermissions
+            return .awaitingPermissions
+        }
+    }
+
+    func refreshSuppressionStatus() {
+        let next = computeSuppressionStatus()
+        if suppressionStatus != next {
+            suppressionStatus = next
         }
     }
 
@@ -555,10 +563,11 @@ final class NotificationService: ObservableObject {
             bannerSilencer.applyZeroFlashSuppression(canReadDB: true, forceCheck: false) { [weak self] count in
                 guard let self else { return }
                 if self.autoDismissMacBanner {
-                    if count > 0 {
-                        self.suppressionStatus = .zeroFlashActive(silencedApps: count)
-                    } else {
-                        self.refreshSuppressionStatus()
+                    let next: SystemBannerSilencer.SuppressionStatus = count > 0
+                        ? .zeroFlashActive(silencedApps: count)
+                        : self.computeSuppressionStatus()
+                    if self.suppressionStatus != next {
+                        self.suppressionStatus = next
                     }
                 }
             }

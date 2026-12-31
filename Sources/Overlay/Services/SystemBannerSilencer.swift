@@ -13,8 +13,9 @@ import CoreFoundation
 /// Key macOS reliability details:
 /// - Never silences protected OS/permission entries (`NotificationClassifier.isProtectedSystemBundleID`).
 /// - Self-heals on startup if an earlier build previously silenced any protected system entry.
-/// - Never reloads `usernoted` unless flags actually changed, with a cooldown to prevent restart loops
-///   or dropped in-flight notifications.
+/// - Never reloads `usernoted` unless flags actually changed, with a cooldown and per-bundle flap
+///   protection to prevent restart loops or dropped in-flight notifications.
+/// - Never kills `NotificationCenter` (which hosts Desktop Widgets on macOS 14+), preventing desktop blinking.
 /// - Notifies `onDaemonsReloaded` so `NotificationService` immediately re-attaches its WAL & dir watchers.
 final class SystemBannerSilencer {
 
@@ -78,6 +79,12 @@ final class SystemBannerSilencer {
     private static let alertStyleMask: Int64 = (1 << 3) | (1 << 4)
     /// Bit 0 (1) = Hide from Notification Center. Clearing bit 0 ensures `usernoted` still writes to `db2/db`.
     private static let hideFromNCBit: Int64 = (1 << 0)
+    /// Periodic background check interval (seconds). Explicit user toggles bypass this via `forceCheck: true`.
+    private static let backgroundSyncInterval: TimeInterval = 300
+    /// Minimum time between automatic background `usernoted` reloads (seconds).
+    private static let backgroundReloadCooldown: TimeInterval = 900
+    /// Stop chasing any bundle ID whose flags macOS reverts after this many re-silence attempts.
+    private static let maxResilenceAttempts: Int = 2
 
     var onDaemonsReloaded: (() -> Void)?
 
@@ -89,6 +96,10 @@ final class SystemBannerSilencer {
     private var lastSyncCheck: Date = .distantPast
     private var lastDaemonReload: Date = .distantPast
     private var _lastWriteError: String? = nil
+    private var cachedBackupCount: Int = 0
+    private var hasLoadedBackupCount: Bool = false
+    private var silencedOnce: Set<String> = []
+    private var resilenceAttempts: [String: Int] = [:]
 
     var lastWriteError: String? {
         stateLock.lock()
@@ -103,15 +114,37 @@ final class SystemBannerSilencer {
         self.backupURL = URL(fileURLWithPath: "\(configDir)/ncprefs_backup.json")
         self.groupContainerPlistURL = URL(fileURLWithPath: "\(home)/Library/Group Containers/group.com.apple.usernoted/Library/Preferences/group.com.apple.usernoted.plist")
         self.legacyNCPrefsURL = URL(fileURLWithPath: "\(home)/Library/Preferences/com.apple.ncprefs.plist")
+        if let map = loadBackup() {
+            self.cachedBackupCount = map.count
+        }
+        self.hasLoadedBackupCount = true
     }
 
     var hasActiveBackup: Bool {
-        guard let map = loadBackup(), !map.isEmpty else { return false }
-        return true
+        backedUpCount > 0
     }
 
     var backedUpCount: Int {
-        loadBackup()?.count ?? 0
+        stateLock.lock()
+        if hasLoadedBackupCount {
+            let count = cachedBackupCount
+            stateLock.unlock()
+            return count
+        }
+        stateLock.unlock()
+        let count = loadBackup()?.count ?? 0
+        stateLock.lock()
+        cachedBackupCount = count
+        hasLoadedBackupCount = true
+        stateLock.unlock()
+        return count
+    }
+
+    private func updateCachedBackupCount(_ count: Int) {
+        stateLock.lock()
+        cachedBackupCount = count
+        hasLoadedBackupCount = true
+        stateLock.unlock()
     }
 
     private func setLastWriteError(_ msg: String?) {
@@ -156,14 +189,17 @@ final class SystemBannerSilencer {
         stateLock.lock()
         let sinceLastCheck = now.timeIntervalSince(lastSyncCheck)
         let sinceLastReload = now.timeIntervalSince(lastDaemonReload)
-        if !forceCheck && sinceLastCheck < 60 {
+        if !forceCheck && sinceLastCheck < Self.backgroundSyncInterval {
+            let count = cachedBackupCount
             stateLock.unlock()
-            completion?(backedUpCount)
+            completion?(count)
             return
         }
-        if sinceLastReload < 5 {
+        let requiredReloadGap: TimeInterval = forceCheck ? 5 : Self.backgroundReloadCooldown
+        if sinceLastReload < requiredReloadGap {
+            let count = cachedBackupCount
             stateLock.unlock()
-            completion?(backedUpCount)
+            completion?(count)
             return
         }
         lastSyncCheck = now
@@ -171,7 +207,7 @@ final class SystemBannerSilencer {
 
         queue.async { [weak self] in
             guard let self else { return }
-            let count = self.performSilencePass()
+            let count = self.performSilencePass(forceCheck: forceCheck)
             DispatchQueue.main.async {
                 completion?(count)
             }
@@ -199,6 +235,10 @@ final class SystemBannerSilencer {
 
     private func shouldSilenceBundleID(_ bundleID: String) -> Bool {
         guard !bundleID.isEmpty, bundleID != "com.amin.NotchPulse" else { return false }
+        // Avoid fighting macOS internal system-center agents that can reset their own flags.
+        if bundleID.hasPrefix("_SYSTEM_CENTER_:") {
+            return false
+        }
         if NotificationClassifier.isProtectedSystemBundleID(bundleID) {
             return false
         }
@@ -231,6 +271,7 @@ final class SystemBannerSilencer {
 
         if backup.isEmpty {
             try? FileManager.default.removeItem(at: backupURL)
+            updateCachedBackupCount(0)
         } else {
             saveBackup(backup)
         }
@@ -240,7 +281,7 @@ final class SystemBannerSilencer {
         }
     }
 
-    private func performSilencePass() -> Int {
+    private func performSilencePass(forceCheck: Bool) -> Int {
         guard let backend = resolveBackend() else {
             setLastWriteError("Notification prefs file not found")
             return 0
@@ -253,6 +294,13 @@ final class SystemBannerSilencer {
 
         var backup = loadBackup() ?? [:]
         var modifiedCount = 0
+        var newlySilenced: [String] = []
+        var restoredProtected = false
+
+        stateLock.lock()
+        let knownSilenced = silencedOnce
+        let attemptsSnapshot = resilenceAttempts
+        stateLock.unlock()
 
         for i in apps.indices {
             guard let bundleID = apps[i]["bundle-id"] as? String,
@@ -266,12 +314,18 @@ final class SystemBannerSilencer {
                     apps[i]["flags"] = NSNumber(value: orig)
                     backup.removeValue(forKey: bundleID)
                     modifiedCount += 1
+                    restoredProtected = true
                 }
                 continue
             }
 
             let currentFlags = flagsNum.int64Value
             if (currentFlags & Self.alertStyleMask) != 0 {
+                // Flap protection: if macOS repeatedly resets this entry's flags, stop chasing it
+                // in background passes so we never bounce usernoted in a loop.
+                if !forceCheck && (attemptsSnapshot[bundleID] ?? 0) >= Self.maxResilenceAttempts {
+                    continue
+                }
                 if backup[bundleID] == nil {
                     backup[bundleID] = currentFlags
                 }
@@ -279,20 +333,40 @@ final class SystemBannerSilencer {
                 if silenced != currentFlags {
                     apps[i]["flags"] = NSNumber(value: silenced)
                     modifiedCount += 1
+                    newlySilenced.append(bundleID)
                 }
             }
         }
 
         if modifiedCount > 0 {
-            saveBackup(backup)
+            if backup.isEmpty {
+                try? FileManager.default.removeItem(at: backupURL)
+                updateCachedBackupCount(0)
+            } else {
+                saveBackup(backup)
+            }
             if writeAppsArray(apps, backend: backend) {
                 setLastWriteError(nil)
+                if !newlySilenced.isEmpty {
+                    stateLock.lock()
+                    for bid in newlySilenced {
+                        if knownSilenced.contains(bid) {
+                            resilenceAttempts[bid, default: 0] += 1
+                        } else {
+                            silencedOnce.insert(bid)
+                        }
+                    }
+                    stateLock.unlock()
+                }
                 reloadNotificationDaemons()
             } else {
                 return 0
             }
-        } else if !backup.isEmpty {
+        } else if !backup.isEmpty || restoredProtected {
+            updateCachedBackupCount(backup.count)
             setLastWriteError(nil)
+        } else {
+            updateCachedBackupCount(0)
         }
 
         return backup.count
@@ -333,6 +407,11 @@ final class SystemBannerSilencer {
 
         if ok {
             try? FileManager.default.removeItem(at: backupURL)
+            updateCachedBackupCount(0)
+            stateLock.lock()
+            silencedOnce.removeAll()
+            resilenceAttempts.removeAll()
+            stateLock.unlock()
         }
         return ok
     }
@@ -373,10 +452,9 @@ final class SystemBannerSilencer {
                 }
                 root["apps"] = apps
                 let outData = try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
-                // Write atomically to disk AND update CFPreferences cache for the exact plist path
+                // Write atomically to the exact group container plist; avoid calling CFPreferencesSetAppValue
+                // with a `.plist` file path (which does not map to a valid preferences domain).
                 try outData.write(to: url, options: .atomic)
-                CFPreferencesSetAppValue("apps" as CFString, apps as CFPropertyList, url.path as CFString)
-                _ = CFPreferencesAppSynchronize(url.path as CFString)
                 return true
             } catch {
                 setLastWriteError(error.localizedDescription)
@@ -405,24 +483,24 @@ final class SystemBannerSilencer {
         }
     }
 
-    /// Reloads `usernoted` (`-9` so it cannot flush stale in-memory preferences over disk)
-    /// and `NotificationCenter`, then notifies `NotificationService` to re-attach watchers.
+    /// Reloads ONLY `usernoted` (`-9` so it cannot flush stale in-memory preferences over disk),
+    /// then notifies `NotificationService` to re-attach watchers.
+    /// Deliberately does NOT kill `NotificationCenter`, which hosts Desktop Widgets on macOS 14+
+    /// and causes visible desktop item blinking whenever terminated.
     private func reloadNotificationDaemons() {
         stateLock.lock()
         lastDaemonReload = Date()
         stateLock.unlock()
 
-        for procName in ["usernoted", "NotificationCenter"] {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-            p.arguments = ["-9", procName]
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try? p.run()
-            p.waitUntilExit()
-        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        p.arguments = ["-9", "usernoted"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
 
-        // Let launchd respawn usernoted + NotificationCenter, then re-attach watchers
+        // Let launchd respawn usernoted, then re-attach watchers
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
             self?.onDaemonsReloaded?()
         }
@@ -441,6 +519,7 @@ final class SystemBannerSilencer {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(map) {
             try? data.write(to: backupURL, options: .atomic)
+            updateCachedBackupCount(map.count)
         }
     }
 }
