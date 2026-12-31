@@ -66,6 +66,12 @@ struct VPNConfigWindowView: View {
     // Rules tab state
     @State private var selectedRuleScope: RuleScopeTab = .primary
     @State private var selectedRuleServerID: String? = nil
+    @State private var selectedGroupID: String = VPNRoutingGroup.directGroupID
+    @State private var showGroupEditorSheet: Bool = false
+    @State private var editingGroupID: String? = nil
+    @State private var groupDraftName: String = ""
+    @State private var groupDraftColorHex: String = VPNRoutingGroup.presetColorHexes[1]
+    @State private var showConflictDetails: Bool = false
     @State private var newRuleTarget: String = ""
     @State private var newRuleLabel: String = ""
     @State private var newRuleTag: String = ""
@@ -113,15 +119,19 @@ struct VPNConfigWindowView: View {
                     $0.id != serverToEdit.id && $0.proto != .systemVPN
                         && !vpnService.wouldCreateCycle(serverID: serverToEdit.id, upstream: .vpn(serverID: $0.id))
                 }
+                let assignableGroups = vpnService.store.routingGroups.filter { !$0.isDirect }
                 ServerEditorView(
                     server: serverToEdit,
                     isNew: isEditingNew,
                     initialUpstream: vpnService.upstream(for: serverToEdit.id),
                     availableParents: candidateParents,
+                    initialGroupID: vpnService.groupID(for: serverToEdit.id),
+                    availableGroups: assignableGroups,
                     onCancel: { editingServer = nil },
-                    onSave: { updated, chosenUpstream in
+                    onSave: { updated, chosenUpstream, chosenGroupID in
                         vpnService.saveServer(updated)
                         vpnService.setUpstream(chosenUpstream, for: updated.id)
+                        vpnService.setServerGroup(chosenGroupID, for: updated.id)
                         editingServer = nil
                     },
                     onDelete: { toDelete in
@@ -201,6 +211,22 @@ struct VPNConfigWindowView: View {
         }
         .sheet(isPresented: $showSDRSheet) {
             sdrPickerSheet
+        }
+        .sheet(isPresented: $showGroupEditorSheet) {
+            RoutingGroupEditorSheet(
+                isEditing: editingGroupID != nil,
+                name: $groupDraftName,
+                colorHex: $groupDraftColorHex,
+                onCancel: { showGroupEditorSheet = false },
+                onSave: {
+                    if let gid = editingGroupID {
+                        vpnService.renameRoutingGroup(gid, name: groupDraftName, colorHex: groupDraftColorHex)
+                    } else if let created = vpnService.createRoutingGroup(name: groupDraftName, colorHex: groupDraftColorHex) {
+                        selectedGroupID = created.id
+                    }
+                    showGroupEditorSheet = false
+                }
+            )
         }
     }
 
@@ -493,11 +519,31 @@ struct VPNConfigWindowView: View {
             .padding(.horizontal, 2)
 
             ForEach(conns) { conn in
+                let assignedGroup = vpnService.routingGroup(for: conn.serverID)
+                let gMembers = assignedGroup.map { vpnService.activeConnections(inGroup: $0.id) } ?? []
+                let gOwner = assignedGroup.flatMap { vpnService.activeOwnerConnection(forGroup: $0.id) }
+                let isGroupOwner = gOwner?.serverID == conn.serverID
                 ActiveConnectionCardRow(
                     conn: conn,
                     upstreamLabel: vpnService.upstreamDisplayName(conn.upstream),
+                    group: assignedGroup,
+                    allVPNGroups: vpnService.store.routingGroups.filter { !$0.isDirect },
+                    isSharedGroup: gMembers.count > 1,
+                    isGroupOwner: isGroupOwner,
                     canSetDefault: multi && !conn.isDefault && conn.proto != .systemVPN,
                     isBusy: vpnService.isBusy,
+                    onAssignGroup: { gid in vpnService.setServerGroup(gid, for: conn.serverID) },
+                    onMakeGroupOwner: {
+                        if let gid = assignedGroup?.id {
+                            vpnService.setGroupActiveOwner(conn.serverID, for: gid)
+                        }
+                    },
+                    onCreateGroup: {
+                        editingGroupID = nil
+                        groupDraftName = ""
+                        groupDraftColorHex = VPNRoutingGroup.presetColorHexes[vpnService.store.routingGroups.count % VPNRoutingGroup.presetColorHexes.count]
+                        showGroupEditorSheet = true
+                    },
                     onSetDefault: { vpnService.setDefaultConnection(serverID: conn.serverID) },
                     onDisconnect: { vpnService.disconnectConnection(serverID: conn.serverID) }
                 )
@@ -739,6 +785,15 @@ struct VPNConfigWindowView: View {
                                 .background(Capsule().fill(slotColor.opacity(0.25)))
                                 .foregroundStyle(slotColor)
                         }
+                        if srv.proto != .systemVPN, let grp = vpnService.routingGroup(for: srv.id) {
+                            Text(grp.name)
+                                .font(.system(size: 8, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(grp.accentColor.opacity(0.16)))
+                                .foregroundStyle(grp.accentColor.opacity(0.95))
+                                .lineLimit(1)
+                        }
                     }
                     HStack(spacing: 6) {
                         Text(subtitle)
@@ -887,14 +942,15 @@ struct VPNConfigWindowView: View {
         return SingBoxDomainMatcher.compile(target: trimmed, type: .pattern)?.humanDescription
     }
 
+    private var activeGroup: VPNRoutingGroup? {
+        if let found = vpnService.store.routingGroups.first(where: { $0.id == selectedGroupID }) {
+            return found
+        }
+        return vpnService.store.routingGroups.first
+    }
+
     private var currentScopeRules: [VPNRule] {
-        if selectedRuleScope == .primary {
-            return vpnService.activeRules
-        }
-        if let sid = selectedRuleServerID, !sid.isEmpty {
-            return vpnService.rulesTargeting(serverID: sid)
-        }
-        return vpnService.store.secondaryRules
+        activeGroup?.rules ?? []
     }
 
     private var ruleCategories: [(name: String, count: Int)] {
@@ -975,82 +1031,114 @@ struct VPNConfigWindowView: View {
     }
 
     private var rulesManagerView: some View {
-        let isSecondaryScope: Bool = selectedRuleScope == .secondary
-        let allRules: [VPNRule] = currentScopeRules
+        let groups: [VPNRoutingGroup] = vpnService.store.routingGroups
+        let currentGroup: VPNRoutingGroup = activeGroup ?? .makeDirectGroup()
+        let isDirectGroup: Bool = currentGroup.isDirect
+        let allRules: [VPNRule] = currentGroup.rules
         let visibleRules: [VPNRule] = filteredRules
-        let shouldGroup: Bool = !isSecondaryScope
-            && selectedRuleCategory == "All"
+        let shouldGroup: Bool = selectedRuleCategory == "All"
             && ruleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let secondaryCount: Int = vpnService.store.secondaryRules.count
-        let secondaryActive: Bool = vpnService.liveStatus.secondaryConnected
         let needsApply: Bool = vpnService.hasPendingRuleChanges && vpnService.liveStatus.connected
+        let conflicts: [VPNRoutingConflict] = vpnService.detectRoutingConflicts()
+        let defaultGroupID: String = vpnService.effectiveDefaultRouteGroupID
+        let defaultGroupName: String = vpnService.routingGroup(id: defaultGroupID)?.name ?? "Default"
 
-        return VStack(alignment: .leading, spacing: 10) {
-            // 1. Top Scope Bar: [VPN 1 Rules] [All Custom / V2 / V3 ...] + Live Apply + Overflow Menu
+        return VStack(alignment: .leading, spacing: 9) {
+            // 1. Global Default Network Selector ("All unmatched traffic → which group / Direct?")
+            GlobalDefaultRouteCard(
+                groups: groups,
+                defaultGroupID: defaultGroupID,
+                ownerLabel: { gid in
+                    if gid == VPNRoutingGroup.directGroupID { return "System Network" }
+                    if let owner = vpnService.activeOwnerConnection(forGroup: gid) {
+                        return "\(owner.slotLabel) · \(owner.serverName)"
+                    }
+                    return "Offline"
+                },
+                isLive: { gid in
+                    gid == VPNRoutingGroup.directGroupID || vpnService.activeOwnerConnection(forGroup: gid) != nil
+                },
+                onSelectDefault: { gid in
+                    vpnService.setDefaultRouteGroup(gid)
+                },
+                needsApply: needsApply,
+                isRefreshing: vpnService.isRefreshingBypass,
+                onApply: { vpnService.refreshBypassAndIPs() }
+            )
+
+            // 2. Real-Time Conflict Banner (shown only when conflicts/overlaps/shared groups exist)
+            if !conflicts.isEmpty {
+                RoutingConflictBanner(
+                    conflicts: conflicts,
+                    isExpanded: $showConflictDetails,
+                    onJumpToGroup: { gid in
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            selectedGroupID = gid
+                            selectedRuleCategory = "All"
+                        }
+                    }
+                )
+            }
+
+            // 3. Scrollable Routing Group Tabs + [+ Group] + Overflow Menu
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
-                        ruleScopeButton(.primary, count: vpnService.activeRules.count)
-                        ruleScopeButton(.secondary, count: secondaryCount)
-                        ForEach(vpnService.distinctCustomTargetServerIDs(), id: \.self) { sid in
-                            customServerScopeButton(serverID: sid)
+                        ForEach(groups) { grp in
+                            groupTabPill(grp, isSelected: grp.id == currentGroup.id)
                         }
+                        Button {
+                            editingGroupID = nil
+                            groupDraftName = ""
+                            groupDraftColorHex = VPNRoutingGroup.presetColorHexes[groups.count % VPNRoutingGroup.presetColorHexes.count]
+                            showGroupEditorSheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text("Group")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.white.opacity(0.08)))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Create a new Routing Group (e.g. Uni, Work, Gaming)")
                     }
                     .padding(3)
                 }
                 .background(Capsule().fill(Color.white.opacity(0.05)))
                 .overlay(Capsule().stroke(Color.white.opacity(0.07), lineWidth: 1))
 
-                Spacer(minLength: 4)
-
-                applyLivePill(needsApply: needsApply)
-
                 Menu {
                     Button("Enable Visible (\(visibleRules.count))") {
-                        if isSecondaryScope {
-                            vpnService.setSecondaryRulesEnabled(visibleRules, enabled: true)
-                        } else {
-                            vpnService.setRulesEnabled(visibleRules, enabled: true)
-                        }
+                        vpnService.setGroupRulesEnabled(visibleRules, inGroup: currentGroup.id, enabled: true)
                     }
                     Button("Disable Visible (\(visibleRules.count))") {
-                        if isSecondaryScope {
-                            vpnService.setSecondaryRulesEnabled(visibleRules, enabled: false)
-                        } else {
-                            vpnService.setRulesEnabled(visibleRules, enabled: false)
-                        }
+                        vpnService.setGroupRulesEnabled(visibleRules, inGroup: currentGroup.id, enabled: false)
                     }
                     if shouldGroup {
                         Divider()
-                        Button("Collapse All Groups") {
+                        Button("Collapse All Categories") {
                             collapsedRuleCategories = Set(groupedFilteredRules.map(\.category))
                         }
-                        Button("Expand All Groups") {
+                        Button("Expand All Categories") {
                             collapsedRuleCategories.removeAll()
                         }
                     }
                     Divider()
-                    Button("Export Backup JSON…") {
-                        vpnService.exportJSONWithDialog()
-                    }
-                    Button("Import Backup JSON…") {
-                        vpnService.importJSONWithDialog()
-                    }
+                    Button("Export Backup JSON…") { vpnService.exportJSONWithDialog() }
+                    Button("Import Backup JSON…") { vpnService.importJSONWithDialog() }
                     Divider()
                     Button("Delete Disabled", role: .destructive) {
                         let disabled = allRules.filter { !$0.enabled }
-                        if isSecondaryScope {
-                            vpnService.deleteSecondaryRules(disabled)
-                        } else {
-                            vpnService.deleteRules(disabled)
-                        }
+                        vpnService.deleteGroupRules(disabled, inGroup: currentGroup.id)
                     }
                     Button("Delete Visible (\(visibleRules.count))", role: .destructive) {
-                        if isSecondaryScope {
-                            vpnService.deleteSecondaryRules(visibleRules)
-                        } else {
-                            vpnService.deleteRules(visibleRules)
-                        }
+                        vpnService.deleteGroupRules(visibleRules, inGroup: currentGroup.id)
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -1068,40 +1156,28 @@ struct VPNConfigWindowView: View {
             }
             .padding(.horizontal, 18)
 
-            // 2. Unified Traffic Flow Card
-            if isSecondaryScope {
-                secondaryTrafficFlowCard(secondaryActive: secondaryActive, secondaryCount: secondaryCount)
-            } else {
-                primaryTrafficFlowCard(primaryRuleCount: vpnService.activeRules.filter(\.enabled).count)
-            }
+            // 4. Selected Group Header Card (owner, standby, offline fallback, assign VPN, rename/delete)
+            groupSummaryCard(currentGroup, defaultGroupName: defaultGroupName)
 
-            // 3. Focused Smart Add Bar
-            smartAddRuleBar(isSecondaryScope: isSecondaryScope)
+            // 5. Smart Add URL / Pattern / IP Bar (adds into the selected group)
+            smartAddRuleBar(isSecondaryScope: !isDirectGroup)
 
-            // 4. Compact Filter Toolbar (only shown when rules exist)
+            // 6. Compact Filter Toolbar
             if !allRules.isEmpty {
                 ruleFilterToolbar(allCount: allRules.count)
             }
 
-            // 5. Rules List / Empty States
+            // 7. Rules List / Empty State
             if allRules.isEmpty {
-                rulesEmptyState(isSecondaryScope: isSecondaryScope)
+                rulesEmptyState(isSecondaryScope: !isDirectGroup)
             } else if visibleRules.isEmpty {
                 VStack(spacing: 8) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.white.opacity(0.05))
-                            .frame(width: 38, height: 38)
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.4))
-                    }
-                    Text("No matching rules")
-                        .font(.system(size: 12.5, weight: .semibold))
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.38))
+                    Text("No matching rules in \(currentGroup.name)")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.72))
-                    Text("Try a different search term or reset your active filters.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.white.opacity(0.4))
                     Button("Clear Filters") {
                         withAnimation(.easeOut(duration: 0.14)) {
                             selectedRuleCategory = "All"
@@ -1115,19 +1191,18 @@ struct VPNConfigWindowView: View {
                     .background(Capsule().fill(Color.cyan.opacity(0.18)))
                     .foregroundStyle(.cyan)
                     .buttonStyle(.plain)
-                    .padding(.top, 2)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: shouldGroup ? 10 : 5) {
                         if shouldGroup {
-                            ForEach(groupedFilteredRules, id: \.category) { group in
-                                ruleCategoryGroupView(category: group.category, rules: group.rules)
+                            ForEach(groupedFilteredRules, id: \.category) { cat in
+                                ruleCategoryGroupView(category: cat.category, rules: cat.rules)
                             }
                         } else {
                             ForEach(visibleRules) { rule in
-                                makeRuleRow(rule, isSecondaryScope: isSecondaryScope, showCategoryPill: selectedRuleCategory == "All")
+                                makeRuleRow(rule, isSecondaryScope: !isDirectGroup, showCategoryPill: selectedRuleCategory == "All")
                             }
                         }
                     }
@@ -1139,6 +1214,143 @@ struct VPNConfigWindowView: View {
         .sheet(item: $editingTagRule) { rule in
             editTagSheet(for: rule)
         }
+    }
+
+    private func groupTabPill(_ grp: VPNRoutingGroup, isSelected: Bool) -> some View {
+        let accent: Color = grp.accentColor
+        let liveOwner: VPNLiveConnection? = grp.isDirect ? nil : vpnService.activeOwnerConnection(forGroup: grp.id)
+        let dotColor: Color = grp.isDirect ? .green : (liveOwner != nil ? .green : Color.white.opacity(0.28))
+        let bg: Color = isSelected ? accent.opacity(0.24) : .clear
+        let stroke: Color = isSelected ? accent.opacity(0.55) : .clear
+        let fg: Color = isSelected ? accent : Color.white.opacity(0.72)
+
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                selectedGroupID = grp.id
+                selectedRuleCategory = "All"
+            }
+        } label: {
+            HStack(spacing: 4.5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 5.5, height: 5.5)
+                Text(grp.name)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+                Text("\(grp.rules.count)")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.white.opacity(isSelected ? 0.22 : 0.08)))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(bg))
+            .overlay(Capsule().stroke(stroke, lineWidth: 1))
+            .foregroundStyle(fg)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func groupSummaryCard(_ grp: VPNRoutingGroup, defaultGroupName: String) -> some View {
+        let accent: Color = grp.accentColor
+        let owner: VPNLiveConnection? = grp.isDirect ? nil : vpnService.activeOwnerConnection(forGroup: grp.id)
+        let assignedServers: [VPNServerConfig] = grp.isDirect
+            ? []
+            : vpnService.store.servers.filter { $0.proto != .systemVPN && vpnService.groupID(for: $0.id) == grp.id }
+        let liveMembers: [VPNLiveConnection] = grp.isDirect ? [] : vpnService.activeConnections(inGroup: grp.id)
+
+        let statusText: String = {
+            if grp.isDirect { return "Bypasses all VPNs → Original System Network" }
+            if let owner {
+                let extra = liveMembers.count > 1 ? " (+\(liveMembers.count - 1) standby)" : ""
+                return "Live via \(owner.slotLabel) · \(owner.serverName)\(extra)"
+            }
+            return "Offline → falls back to \(defaultGroupName)"
+        }()
+        let statusColor: Color = grp.isDirect ? .green : (owner != nil ? .green : .orange)
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(grp.name)
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(.white)
+                Text(statusText)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(statusColor.opacity(0.9))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+
+            if !grp.isDirect {
+                Menu {
+                    Text("Assign server to \(grp.name)")
+                    ForEach(vpnService.store.servers.filter { $0.proto != .systemVPN }) { srv in
+                        let inGrp = assignedServers.contains(where: { $0.id == srv.id })
+                        Button {
+                            vpnService.setServerGroup(grp.id, for: srv.id)
+                        } label: {
+                            Label(srv.displayName, systemImage: inGrp ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(assignedServers.isEmpty ? "Assign VPN" : "\(assignedServers.count) VPN")
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(accent.opacity(0.18)))
+                    .foregroundStyle(accent)
+                    .contentShape(Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+
+                Button {
+                    editingGroupID = grp.id
+                    groupDraftName = grp.name
+                    groupDraftColorHex = grp.colorHex
+                    showGroupEditorSheet = true
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(Color.white.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+                .help("Rename or recolor group")
+
+                if !grp.isBuiltIn {
+                    Button {
+                        let deletingID = grp.id
+                        selectedGroupID = VPNRoutingGroup.directGroupID
+                        vpnService.deleteRoutingGroup(deletingID)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.red.opacity(0.85))
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(Color.red.opacity(0.13)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delete group (servers move to General VPN)")
+                }
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(accent.opacity(0.07)))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(accent.opacity(0.24), lineWidth: 1))
+        .padding(.horizontal, 18)
     }
 
     private func applyLivePill(needsApply: Bool) -> some View {
@@ -1499,10 +1711,8 @@ struct VPNConfigWindowView: View {
                 .textFieldStyle(.roundedBorder)
             HStack {
                 Button("Auto") {
-                    if selectedRuleScope == .secondary {
-                        vpnService.updateSecondaryRuleTag(rule, tag: "")
-                    } else {
-                        vpnService.updateRuleTag(rule, tag: "")
+                    if let gid = activeGroup?.id {
+                        vpnService.updateRuleTag(rule, inGroup: gid, tag: "")
                     }
                     editingTagRule = nil
                 }
@@ -1511,10 +1721,8 @@ struct VPNConfigWindowView: View {
                     editingTagRule = nil
                 }
                 Button("Save") {
-                    if selectedRuleScope == .secondary {
-                        vpnService.updateSecondaryRuleTag(rule, tag: editingTagText)
-                    } else {
-                        vpnService.updateRuleTag(rule, tag: editingTagText)
+                    if let gid = activeGroup?.id {
+                        vpnService.updateRuleTag(rule, inGroup: gid, tag: editingTagText)
                     }
                     editingTagRule = nil
                 }
@@ -1565,59 +1773,30 @@ struct VPNConfigWindowView: View {
     }
 
     private func makeRuleRow(_ rule: VPNRule, isSecondaryScope: Bool, showCategoryPill: Bool) -> some View {
+        let currentGroup: VPNRoutingGroup = activeGroup ?? .makeDirectGroup()
         let resolvedIPs: [String] = vpnService.resolvedIPsByRuleID[rule.id] ?? []
-        let overriddenBypass: String? = isSecondaryScope ? overriddenBypassTarget(for: rule) : nil
-        let targetBadge: String? = {
-            if let sid = rule.targetServerID, !sid.isEmpty {
-                if let slot = vpnService.connectionSlotLabel(for: sid) {
-                    let name = vpnService.allServers.first(where: { $0.id == sid })?.displayName ?? ""
-                    return name.isEmpty ? slot : "\(slot)"
-                }
-                let name = vpnService.allServers.first(where: { $0.id == sid })?.displayName ?? "VPN"
-                return "\(name.prefix(8)) (off)"
-            }
-            if isSecondaryScope { return "V2" }
-            return nil
-        }()
-        let routeServers = vpnService.store.servers.filter { $0.proto != .systemVPN }
-        let liveSlotMap: [String: String] = Dictionary(uniqueKeysWithValues: vpnService.activeConnections.map { ($0.serverID, $0.slotLabel) })
+        let conflict: (text: String, isError: Bool)? = vpnService.conflictNote(for: rule, inGroup: currentGroup.id)
+        let otherGroups: [VPNRoutingGroup] = vpnService.store.routingGroups.filter { $0.id != currentGroup.id }
 
-        return RuleRowView(
+        return GroupRuleRowView(
             rule: rule,
-            isSecondaryScope: isSecondaryScope,
+            currentGroup: currentGroup,
+            otherGroups: otherGroups,
             showCategoryPill: showCategoryPill,
             resolvedIPs: resolvedIPs,
-            overriddenBypass: overriddenBypass,
-            targetBadge: targetBadge,
-            availableServers: routeServers,
-            liveSlotMap: liveSlotMap,
-            onMove: {
-                if isSecondaryScope {
-                    vpnService.moveRuleToPrimary(rule)
-                } else {
-                    vpnService.moveRuleToSecondary(rule)
-                }
-            },
-            onAssignDestination: { target, serverID in
-                vpnService.updateRuleDestination(rule, isCustomList: isSecondaryScope, destination: target, serverID: serverID)
+            conflictNote: conflict,
+            onMoveToGroup: { destID in
+                vpnService.moveRule(rule, fromGroup: currentGroup.id, toGroup: destID)
             },
             onEditTag: {
                 editingTagRule = rule
                 editingTagText = rule.tag
             },
             onToggle: {
-                if isSecondaryScope {
-                    vpnService.toggleSecondaryRule(rule)
-                } else {
-                    vpnService.toggleRule(rule)
-                }
+                vpnService.toggleRule(rule, inGroup: currentGroup.id)
             },
             onDelete: {
-                if isSecondaryScope {
-                    vpnService.deleteSecondaryRule(rule)
-                } else {
-                    vpnService.deleteRule(rule)
-                }
+                vpnService.deleteRule(rule, inGroup: currentGroup.id)
             },
             onCopy: {
                 NSPasteboard.general.clearContents()
@@ -1871,33 +2050,14 @@ struct VPNConfigWindowView: View {
     }
 
     private func submitNewRule() {
-        let result: RuleAddResult
-        if selectedRuleScope == .secondary {
-            if let sid = selectedRuleServerID, !sid.isEmpty {
-                result = vpnService.addRuleForServer(
-                    target: newRuleTarget,
-                    type: newRuleTypeOverride,
-                    serverID: sid,
-                    label: newRuleLabel,
-                    tag: newRuleTag
-                )
-            } else {
-                result = vpnService.addSecondaryRuleResult(
-                    target: newRuleTarget,
-                    type: newRuleTypeOverride,
-                    label: newRuleLabel,
-                    tag: newRuleTag
-                )
-            }
-        } else {
-            result = vpnService.addRuleResult(
-                target: newRuleTarget,
-                type: newRuleTypeOverride,
-                label: newRuleLabel,
-                tag: newRuleTag,
-                routeTarget: .auto
-            )
-        }
+        let gid = activeGroup?.id ?? VPNRoutingGroup.directGroupID
+        let result = vpnService.addRuleResult(
+            toGroup: gid,
+            target: newRuleTarget,
+            type: newRuleTypeOverride,
+            label: newRuleLabel,
+            tag: newRuleTag
+        )
         switch result {
         case .added:
             duplicateRuleAlert = nil
@@ -1909,7 +2069,7 @@ struct VPNConfigWindowView: View {
         case .duplicate(let existing):
             NSSound.beep()
             duplicateExistingRule = existing
-            let listName = selectedRuleScope == .secondary ? "VPN 2 URLs" : existing.resolvedCategory
+            let listName = activeGroup?.name ?? existing.resolvedCategory
             duplicateRuleAlert = "'\(existing.target)' already exists in \(listName)."
         case .invalid:
             break
@@ -2738,12 +2898,15 @@ private struct ServerEditorView: View {
     let isNew: Bool
     let initialUpstream: VPNUpstream
     let availableParents: [VPNServerConfig]
+    let initialGroupID: String
+    let availableGroups: [VPNRoutingGroup]
     let onCancel: () -> Void
-    let onSave: (VPNServerConfig, VPNUpstream) -> Void
+    let onSave: (VPNServerConfig, VPNUpstream, String) -> Void
     let onDelete: (VPNServerConfig) -> Void
 
     @State private var portText: String = ""
     @State private var chosenParentID: String = "" // "" = Original System Network
+    @State private var chosenGroupID: String = VPNRoutingGroup.generalGroupID
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2774,7 +2937,7 @@ private struct ServerEditorView: View {
                     server.port = Int(portText) ?? server.proto.defaultPort
                     server.rawURI = nil
                     let upstream: VPNUpstream = chosenParentID.isEmpty ? .systemNetwork : .vpn(serverID: chosenParentID)
-                    onSave(server, upstream)
+                    onSave(server, upstream, chosenGroupID)
                 } label: {
                     Text("Save")
                         .font(.system(size: 12, weight: .bold))
@@ -2893,6 +3056,28 @@ private struct ServerEditorView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
+                        if !availableGroups.isEmpty && server.proto != .systemVPN {
+                            Divider().overlay(Color.white.opacity(0.08))
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text("Routing Group")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                    Spacer()
+                                    Picker("", selection: $chosenGroupID) {
+                                        ForEach(availableGroups) { g in
+                                            Text(g.name).tag(g.id)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(maxWidth: 260)
+                                }
+                                Text("URLs in this group automatically route through this VPN when connected.")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                        }
+
                         if !availableParents.isEmpty && server.proto != .systemVPN {
                             Divider().overlay(Color.white.opacity(0.08))
                             VStack(alignment: .leading, spacing: 5) {
@@ -2941,6 +3126,7 @@ private struct ServerEditorView: View {
         .onAppear {
             portText = "\(server.port)"
             chosenParentID = initialUpstream.parentServerID ?? ""
+            chosenGroupID = initialGroupID
         }
     }
 
@@ -3071,8 +3257,15 @@ private struct RuleCategoryHeaderView: View {
 private struct ActiveConnectionCardRow: View {
     let conn: VPNLiveConnection
     let upstreamLabel: String
+    let group: VPNRoutingGroup?
+    let allVPNGroups: [VPNRoutingGroup]
+    let isSharedGroup: Bool
+    let isGroupOwner: Bool
     let canSetDefault: Bool
     let isBusy: Bool
+    let onAssignGroup: (String) -> Void
+    let onMakeGroupOwner: () -> Void
+    let onCreateGroup: () -> Void
     let onSetDefault: () -> Void
     let onDisconnect: () -> Void
 
@@ -3083,6 +3276,8 @@ private struct ActiveConnectionCardRow: View {
         let ifaceDetail: String = conn.iface.isEmpty
             ? ""
             : (conn.tunnelIP.isEmpty ? conn.iface : "\(conn.iface) · \(conn.tunnelIP)")
+        let groupColor: Color = group?.accentColor ?? .cyan
+        let groupTitle: String = group?.name ?? "General"
 
         return HStack(spacing: 8) {
             Text(conn.slotLabel)
@@ -3106,6 +3301,25 @@ private struct ActiveConnectionCardRow: View {
                             .background(Capsule().fill(Color.green.opacity(0.22)))
                             .foregroundStyle(.green)
                     }
+                    if isSharedGroup {
+                        if isGroupOwner {
+                            Text("OWNER")
+                                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(groupColor.opacity(0.22)))
+                                .foregroundStyle(groupColor)
+                        } else {
+                            Button("STANDBY", action: onMakeGroupOwner)
+                                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.orange.opacity(0.20)))
+                                .foregroundStyle(.orange)
+                                .buttonStyle(.plain)
+                                .help("Click to make \(conn.serverName) the active owner of \(groupTitle)")
+                        }
+                    }
                 }
                 HStack(spacing: 5) {
                     Text(isSystem ? "System Network" : "Via \(upstreamLabel)")
@@ -3125,6 +3339,33 @@ private struct ActiveConnectionCardRow: View {
             }
 
             Spacer(minLength: 4)
+
+            if conn.proto != .systemVPN {
+                Menu {
+                    Text("Assign to Routing Group")
+                    ForEach(allVPNGroups) { g in
+                        Button {
+                            onAssignGroup(g.id)
+                        } label: {
+                            Label(g.name, systemImage: g.id == group?.id ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                    Divider()
+                    Button("+ New Group…", action: onCreateGroup)
+                } label: {
+                    Text(groupTitle)
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(groupColor.opacity(0.18)))
+                        .foregroundStyle(groupColor)
+                        .contentShape(Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Assign \(conn.serverName) to a Routing Group")
+            }
 
             if canSetDefault {
                 Button("Default", action: onSetDefault)
@@ -3153,6 +3394,378 @@ private struct ActiveConnectionCardRow: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.black.opacity(0.32)))
+    }
+}
+
+private struct GlobalDefaultRouteCard: View {
+    let groups: [VPNRoutingGroup]
+    let defaultGroupID: String
+    let ownerLabel: (String) -> String
+    let isLive: (String) -> Bool
+    let onSelectDefault: (String) -> Void
+    let needsApply: Bool
+    let isRefreshing: Bool
+    let onApply: () -> Void
+
+    var body: some View {
+        let selectedGroup = groups.first(where: { $0.id == defaultGroupID })
+        let live = isLive(defaultGroupID)
+        let accent: Color = selectedGroup?.accentColor ?? .green
+        let bg: Color = needsApply ? Color.orange.opacity(0.24) : Color.white.opacity(0.08)
+        let fg: Color = needsApply ? .orange : (isRefreshing ? .white.opacity(0.45) : .white.opacity(0.85))
+
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("ALL UNMATCHED TRAFFIC")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.48))
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(live ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(ownerLabel(defaultGroupID))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Menu {
+                ForEach(groups) { g in
+                    Button {
+                        onSelectDefault(g.id)
+                    } label: {
+                        Label("\(g.name) (\(ownerLabel(g.id)))", systemImage: g.id == defaultGroupID ? "checkmark.circle.fill" : "circle")
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                    Text(selectedGroup?.name ?? "Direct")
+                        .font(.system(size: 10.5, weight: .bold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .opacity(0.7)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(accent.opacity(0.20)))
+                .overlay(Capsule().stroke(accent.opacity(0.45), lineWidth: 1))
+                .foregroundStyle(accent)
+                .contentShape(Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+
+            Button(action: onApply) {
+                HStack(spacing: 4) {
+                    Image(systemName: needsApply ? "bolt.fill" : "arrow.clockwise")
+                        .font(.system(size: 9.5, weight: .bold))
+                    Text(isRefreshing ? "Applying…" : (needsApply ? "Apply" : "Refresh"))
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(bg))
+                .foregroundStyle(fg)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isRefreshing)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.045)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+        .padding(.horizontal, 18)
+    }
+}
+
+private struct RoutingConflictBanner: View {
+    let conflicts: [VPNRoutingConflict]
+    @Binding var isExpanded: Bool
+    let onJumpToGroup: (String) -> Void
+
+    var body: some View {
+        let errorCount = conflicts.filter { $0.severity == .error }.count
+        let warnCount = conflicts.count - errorCount
+        let bannerColor: Color = errorCount > 0 ? .red : .orange
+        let summaryParts: [String] = [
+            errorCount > 0 ? "\(errorCount) duplicate\(errorCount == 1 ? "" : "s")" : "",
+            warnCount > 0 ? "\(warnCount) note\(warnCount == 1 ? "" : "s")" : ""
+        ].filter { !$0.isEmpty }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: errorCount > 0 ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(bannerColor)
+                    Text("Routing Check: \(summaryParts.joined(separator: " · "))")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(bannerColor)
+                    Spacer()
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(bannerColor.opacity(0.8))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(conflicts.prefix(6)) { c in
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(c.severity == .error ? Color.red : Color.orange)
+                                .frame(width: 5, height: 5)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(c.title)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .lineLimit(1)
+                                Text(c.detail)
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.white.opacity(0.55))
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            if let gid = c.groupID {
+                                Button("Open") { onJumpToGroup(gid) }
+                                    .font(.system(size: 9, weight: .bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.white.opacity(0.10)))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(bannerColor.opacity(0.11)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(bannerColor.opacity(0.32), lineWidth: 1))
+        .padding(.horizontal, 18)
+    }
+}
+
+private struct GroupRuleRowView: View {
+    let rule: VPNRule
+    let currentGroup: VPNRoutingGroup
+    let otherGroups: [VPNRoutingGroup]
+    let showCategoryPill: Bool
+    let resolvedIPs: [String]
+    let conflictNote: (text: String, isError: Bool)?
+    let onMoveToGroup: (String) -> Void
+    let onEditTag: () -> Void
+    let onToggle: () -> Void
+    let onDelete: () -> Void
+    let onCopy: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        let accent: Color = currentGroup.accentColor
+        let typeBg: Color = rule.type.accentColor.opacity(rule.enabled ? 0.18 : 0.07)
+        let typeFg: Color = rule.type.accentColor.opacity(rule.enabled ? 1.0 : 0.42)
+        let targetColor: Color = rule.enabled ? Color.white.opacity(0.95) : Color.white.opacity(0.38)
+        let subtitle: String? = rule.patternSummary ?? (rule.label.isEmpty ? nil : rule.label)
+        let rowFill: Color = isHovered ? accent.opacity(rule.enabled ? 0.10 : 0.04) : Color.white.opacity(rule.enabled ? 0.038 : 0.018)
+        let rowStroke: Color = isHovered ? accent.opacity(0.30) : Color.white.opacity(0.05)
+
+        return HStack(spacing: 9) {
+            Text(rule.type.shortLabel)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .frame(width: 32, height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(typeBg))
+                .foregroundStyle(typeFg)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(rule.target)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .strikethrough(!rule.enabled, color: Color.white.opacity(0.32))
+                        .foregroundStyle(targetColor)
+                        .lineLimit(1)
+
+                    if let conflictNote {
+                        let cColor: Color = conflictNote.isError ? .red : .purple
+                        Text(conflictNote.text)
+                            .font(.system(size: 8, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(cColor.opacity(0.20)))
+                            .foregroundStyle(cColor)
+                            .lineLimit(1)
+                    }
+
+                    if showCategoryPill {
+                        Text(rule.resolvedCategory)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.white.opacity(0.08)))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                }
+
+                if subtitle != nil || !resolvedIPs.isEmpty {
+                    HStack(spacing: 6) {
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.white.opacity(0.45))
+                                .lineLimit(1)
+                        }
+                        if !resolvedIPs.isEmpty {
+                            let extra = max(0, resolvedIPs.count - 2)
+                            let text = resolvedIPs.prefix(2).joined(separator: ", ") + (extra > 0 ? " +\(extra)" : "")
+                            Text(text)
+                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 0.5)
+                                .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.green.opacity(0.11)))
+                                .foregroundStyle(.green.opacity(0.85))
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 3) {
+                if !otherGroups.isEmpty {
+                    Menu {
+                        Text("Move to Group")
+                        ForEach(otherGroups) { g in
+                            Button(g.name) { onMoveToGroup(g.id) }
+                        }
+                    } label: {
+                        Text("Move")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(accent.opacity(0.18)))
+                            .foregroundStyle(accent)
+                            .contentShape(Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                }
+
+                Button(action: onEditTag) {
+                    Image(systemName: "tag")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .frame(width: 21, height: 21)
+                        .background(Circle().fill(Color.white.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.red.opacity(0.85))
+                        .frame(width: 21, height: 21)
+                        .background(Circle().fill(Color.red.opacity(0.11)))
+                }
+                .buttonStyle(.plain)
+            }
+            .opacity(isHovered ? 1.0 : 0.0)
+            .allowsHitTesting(isHovered)
+
+            Toggle("", isOn: Binding(get: { rule.enabled }, set: { _ in onToggle() }))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6.5)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(rowFill))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(rowStroke, lineWidth: 0.8))
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .contextMenu {
+            Button("Copy Target", action: onCopy)
+            Button("Edit Tag…", action: onEditTag)
+            if !otherGroups.isEmpty {
+                Menu("Move to Group") {
+                    ForEach(otherGroups) { g in
+                        Button(g.name) { onMoveToGroup(g.id) }
+                    }
+                }
+            }
+            Divider()
+            Button(rule.enabled ? "Disable" : "Enable", action: onToggle)
+            Button("Delete", role: .destructive, action: onDelete)
+        }
+    }
+}
+
+private struct RoutingGroupEditorSheet: View {
+    let isEditing: Bool
+    @Binding var name: String
+    @Binding var colorHex: String
+    let onCancel: () -> Void
+    let onSave: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(isEditing ? "Edit Routing Group" : "New Routing Group")
+                .font(.system(size: 15, weight: .bold))
+            TextField("Group name (e.g. Uni, Work, Gaming)", text: $name)
+                .textFieldStyle(.roundedBorder)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Color")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    ForEach(VPNRoutingGroup.presetColorHexes, id: \.self) { hex in
+                        let c = VPNRoutingGroup.color(fromHex: hex)
+                        Button {
+                            colorHex = hex
+                        } label: {
+                            Circle()
+                                .fill(c)
+                                .frame(width: 22, height: 22)
+                                .overlay(
+                                    Circle().stroke(Color.white, lineWidth: colorHex == hex ? 2.5 : 0)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                Button(isEditing ? "Save" : "Create", action: onSave)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 340)
+        .preferredColorScheme(.dark)
     }
 }
 

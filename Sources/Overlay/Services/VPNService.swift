@@ -481,6 +481,9 @@ esac
     private func loadStore() {
         guard let data = try? Data(contentsOf: storeFileURL),
               var decoded = try? JSONDecoder().decode(VPNStoreData.self, from: data) else {
+            var fresh = VPNStoreData()
+            ensureBuiltInGroups(in: &fresh)
+            self.store = fresh
             return
         }
         // Migrate any legacy rules tagged `routeTarget == .secondary` out of Primary lists
@@ -512,10 +515,513 @@ esac
         decoded.bypassRules = extractSecondary(from: decoded.bypassRules)
         decoded.vpnRules = extractSecondary(from: decoded.vpnRules)
         decoded.secondaryRules = migratedSecondary
+
+        // Migrate legacy rule lists into named `routingGroups` once while keeping every rule intact.
+        if migrateIntoRoutingGroups(in: &decoded) {
+            migrated = true
+        }
+        if ensureBuiltInGroups(in: &decoded) {
+            migrated = true
+        }
+        if decoded.defaultRouteGroupID == nil {
+            decoded.defaultRouteGroupID = decoded.mode == .vpnDefault
+                ? VPNRoutingGroup.generalGroupID
+                : VPNRoutingGroup.directGroupID
+            migrated = true
+        }
+
         self.store = decoded
         if migrated {
             saveStore()
         }
+    }
+
+    @discardableResult
+    private func ensureBuiltInGroups(in data: inout VPNStoreData) -> Bool {
+        var changed = false
+        if !data.routingGroups.contains(where: { $0.id == VPNRoutingGroup.directGroupID }) {
+            data.routingGroups.insert(.makeDirectGroup(), at: 0)
+            changed = true
+        }
+        if !data.routingGroups.contains(where: { $0.id == VPNRoutingGroup.generalGroupID }) {
+            let insertAt = min(1, data.routingGroups.count)
+            data.routingGroups.insert(.makeGeneralGroup(), at: insertAt)
+            changed = true
+        }
+        return changed
+    }
+
+    private func migrateIntoRoutingGroups(in data: inout VPNStoreData) -> Bool {
+        guard data.routingGroups.isEmpty else { return false }
+
+        func dedupe(_ list: [VPNRule]) -> [VPNRule] {
+            var seen = Set<String>()
+            var out: [VPNRule] = []
+            for r in list {
+                let key = Self.normalizeRuleTarget(r.target).lowercased()
+                guard !key.isEmpty, seen.insert(key).inserted else { continue }
+                out.append(r)
+            }
+            return out
+        }
+
+        var groups: [VPNRoutingGroup] = [
+            .makeDirectGroup(rules: dedupe(data.bypassRules)),
+            .makeGeneralGroup(rules: dedupe(data.vpnRules))
+        ]
+        var serverGroupMap = data.serverGroupIDs
+
+        // Bucket legacy secondary rules by explicit `targetServerID` or shared `vpn2` group
+        var vpn2Rules: [VPNRule] = []
+        var perServerBuckets: [String: [VPNRule]] = [:]
+        for r in data.secondaryRules {
+            if let sid = r.targetServerID, !sid.isEmpty, sid != data.secondaryServerID {
+                perServerBuckets[sid, default: []].append(r)
+            } else {
+                vpn2Rules.append(r)
+            }
+        }
+
+        if !vpn2Rules.isEmpty || data.secondaryServerID != nil {
+            let secServer = data.secondaryServerID.flatMap { sid in data.servers.first(where: { $0.id == sid }) }
+            let gName = secServer.map { "\($0.displayName)" } ?? "VPN 2"
+            groups.append(VPNRoutingGroup(
+                id: VPNRoutingGroup.vpn2GroupID,
+                name: gName,
+                colorHex: "a855f7",
+                isBuiltIn: false,
+                isDirect: false,
+                rules: dedupe(vpn2Rules),
+                activeOwnerServerID: data.secondaryServerID
+            ))
+            if let secID = data.secondaryServerID {
+                serverGroupMap[secID] = VPNRoutingGroup.vpn2GroupID
+            }
+        }
+
+        let palette = VPNRoutingGroup.presetColorHexes
+        var colorIdx = 2
+        for (sid, rules) in perServerBuckets.sorted(by: { $0.key < $1.key }) {
+            let gid = "srv_\(sid)"
+            let name = data.servers.first(where: { $0.id == sid })?.displayName ?? "Custom VPN"
+            groups.append(VPNRoutingGroup(
+                id: gid,
+                name: name,
+                colorHex: palette[colorIdx % palette.count],
+                isBuiltIn: false,
+                isDirect: false,
+                rules: dedupe(rules),
+                activeOwnerServerID: sid
+            ))
+            serverGroupMap[sid] = gid
+            colorIdx += 1
+        }
+
+        if let selID = data.selectedServerID, serverGroupMap[selID] == nil {
+            serverGroupMap[selID] = VPNRoutingGroup.generalGroupID
+        }
+
+        data.routingGroups = groups
+        data.serverGroupIDs = serverGroupMap
+        data.defaultRouteGroupID = data.mode == .vpnDefault
+            ? VPNRoutingGroup.generalGroupID
+            : VPNRoutingGroup.directGroupID
+        return true
+    }
+
+    // MARK: - Routing Groups, Global Default Network & Real-Time Conflict Detection
+
+    var effectiveDefaultRouteGroupID: String {
+        if let gid = store.defaultRouteGroupID,
+           store.routingGroups.contains(where: { $0.id == gid }) {
+            return gid
+        }
+        return store.mode == .vpnDefault
+            ? VPNRoutingGroup.generalGroupID
+            : VPNRoutingGroup.directGroupID
+    }
+
+    func routingGroup(id: String) -> VPNRoutingGroup? {
+        store.routingGroups.first(where: { $0.id == id })
+    }
+
+    func groupID(for serverID: String) -> String {
+        if let assigned = store.serverGroupIDs[serverID],
+           store.routingGroups.contains(where: { $0.id == assigned && !$0.isDirect }) {
+            return assigned
+        }
+        return VPNRoutingGroup.generalGroupID
+    }
+
+    func routingGroup(for serverID: String) -> VPNRoutingGroup? {
+        routingGroup(id: groupID(for: serverID))
+    }
+
+    func setServerGroup(_ groupID: String, for serverID: String) {
+        guard let g = routingGroup(id: groupID), !g.isDirect else { return }
+        store.serverGroupIDs[serverID] = groupID
+        // Make this server the preferred owner if it's currently connected
+        if activeConnection(for: serverID) != nil,
+           let idx = store.routingGroups.firstIndex(where: { $0.id == groupID }) {
+            store.routingGroups[idx].activeOwnerServerID = serverID
+        }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Assigned to group \(g.name)")
+    }
+
+    func setGroupActiveOwner(_ serverID: String, for groupID: String) {
+        guard let idx = store.routingGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        store.routingGroups[idx].activeOwnerServerID = serverID
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        let name = allServers.first(where: { $0.id == serverID })?.displayName ?? "VPN"
+        setFeedback("\(name) now owns \(store.routingGroups[idx].name)")
+    }
+
+    func activeConnections(inGroup groupID: String) -> [VPNLiveConnection] {
+        activeConnections.filter { self.groupID(for: $0.serverID) == groupID }
+    }
+
+    func activeOwnerConnection(forGroup groupID: String) -> VPNLiveConnection? {
+        let members = activeConnections(inGroup: groupID)
+        guard !members.isEmpty else { return nil }
+        if let pref = routingGroup(id: groupID)?.activeOwnerServerID,
+           let matched = members.first(where: { $0.serverID == pref }) {
+            return matched
+        }
+        return members.first(where: \.isDefault) ?? members.first
+    }
+
+    func setDefaultRouteGroup(_ groupID: String) {
+        guard store.routingGroups.contains(where: { $0.id == groupID }) else { return }
+        store.defaultRouteGroupID = groupID
+        store.mode = (groupID == VPNRoutingGroup.directGroupID) ? .directDefault : .vpnDefault
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        let gName = routingGroup(id: groupID)?.name ?? "Default"
+        setFeedback("All unmatched traffic → \(gName)")
+    }
+
+    @discardableResult
+    func createRoutingGroup(name: String, colorHex: String) -> VPNRoutingGroup? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let group = VPNRoutingGroup(
+            id: "grp_\(UUID().uuidString.prefix(8).lowercased())",
+            name: trimmed,
+            colorHex: colorHex,
+            isBuiltIn: false,
+            isDirect: false,
+            rules: []
+        )
+        store.routingGroups.append(group)
+        saveStore()
+        setFeedback("Created group \(trimmed)")
+        return group
+    }
+
+    func renameRoutingGroup(_ groupID: String, name: String, colorHex: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = store.routingGroups.firstIndex(where: { $0.id == groupID }),
+              !store.routingGroups[idx].isDirect else { return }
+        store.routingGroups[idx].name = trimmed
+        store.routingGroups[idx].colorHex = colorHex
+        saveStore()
+        setFeedback("Updated group \(trimmed)")
+    }
+
+    func deleteRoutingGroup(_ groupID: String) {
+        guard let idx = store.routingGroups.firstIndex(where: { $0.id == groupID }),
+              !store.routingGroups[idx].isBuiltIn else { return }
+        let name = store.routingGroups[idx].name
+        store.routingGroups.remove(at: idx)
+        for (sid, gid) in store.serverGroupIDs where gid == groupID {
+            store.serverGroupIDs[sid] = VPNRoutingGroup.generalGroupID
+        }
+        if store.defaultRouteGroupID == groupID {
+            store.defaultRouteGroupID = VPNRoutingGroup.generalGroupID
+        }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Deleted group \(name)")
+    }
+
+    func addRuleResult(
+        toGroup groupID: String,
+        target: String,
+        type: VPNRuleType? = nil,
+        label: String = "",
+        tag: String = ""
+    ) -> RuleAddResult {
+        let cleaned = Self.normalizeRuleTarget(target)
+        guard !cleaned.isEmpty,
+              let gIdx = store.routingGroups.firstIndex(where: { $0.id == groupID }) else {
+            return .invalid
+        }
+        let key = cleaned.lowercased()
+        if let existing = store.routingGroups[gIdx].rules.first(where: {
+            Self.normalizeRuleTarget($0.target).lowercased() == key
+        }) {
+            setFeedback("Already in \(store.routingGroups[gIdx].name): \(existing.target)", isError: true)
+            return .duplicate(existing)
+        }
+        let resolvedType: VPNRuleType
+        if let type {
+            resolvedType = (type == .domain && Self.detectRuleType(for: cleaned) == .pattern) ? .pattern : type
+        } else {
+            resolvedType = Self.detectRuleType(for: cleaned)
+        }
+        let rule = VPNRule(
+            target: cleaned,
+            type: resolvedType,
+            label: label,
+            tag: tag.trimmingCharacters(in: .whitespacesAndNewlines),
+            routeTarget: store.routingGroups[gIdx].isDirect ? .direct : .primary
+        )
+        store.routingGroups[gIdx].rules.append(rule)
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Added \(cleaned) → \(store.routingGroups[gIdx].name)")
+        return .added(rule)
+    }
+
+    func toggleRule(_ rule: VPNRule, inGroup groupID: String) {
+        guard let gIdx = store.routingGroups.firstIndex(where: { $0.id == groupID }),
+              let rIdx = store.routingGroups[gIdx].rules.firstIndex(where: { $0.id == rule.id }) else { return }
+        store.routingGroups[gIdx].rules[rIdx].enabled.toggle()
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+    }
+
+    func deleteRule(_ rule: VPNRule, inGroup groupID: String) {
+        guard let gIdx = store.routingGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        store.routingGroups[gIdx].rules.removeAll { $0.id == rule.id }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+    }
+
+    func moveRule(_ rule: VPNRule, fromGroup sourceID: String, toGroup destID: String) {
+        guard sourceID != destID,
+              let sIdx = store.routingGroups.firstIndex(where: { $0.id == sourceID }),
+              let dIdx = store.routingGroups.firstIndex(where: { $0.id == destID }) else { return }
+        store.routingGroups[sIdx].rules.removeAll { $0.id == rule.id }
+        let key = Self.normalizeRuleTarget(rule.target).lowercased()
+        if !store.routingGroups[dIdx].rules.contains(where: { Self.normalizeRuleTarget($0.target).lowercased() == key }) {
+            var copy = rule
+            copy.routeTarget = store.routingGroups[dIdx].isDirect ? .direct : .primary
+            copy.targetServerID = nil
+            store.routingGroups[dIdx].rules.append(copy)
+        }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Moved \(rule.target) → \(store.routingGroups[dIdx].name)")
+    }
+
+    func updateRuleTag(_ rule: VPNRule, inGroup groupID: String, tag: String) {
+        guard let gIdx = store.routingGroups.firstIndex(where: { $0.id == groupID }),
+              let rIdx = store.routingGroups[gIdx].rules.firstIndex(where: { $0.id == rule.id }) else { return }
+        store.routingGroups[gIdx].rules[rIdx].tag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        saveStore()
+    }
+
+    func setGroupRulesEnabled(_ rules: [VPNRule], inGroup groupID: String, enabled: Bool) {
+        guard let gIdx = store.routingGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let ids = Set(rules.map(\.id))
+        for i in store.routingGroups[gIdx].rules.indices where ids.contains(store.routingGroups[gIdx].rules[i].id) {
+            store.routingGroups[gIdx].rules[i].enabled = enabled
+        }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("\(enabled ? "Enabled" : "Disabled") \(ids.count) rule(s)")
+    }
+
+    func deleteGroupRules(_ rules: [VPNRule], inGroup groupID: String) {
+        guard let gIdx = store.routingGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let ids = Set(rules.map(\.id))
+        store.routingGroups[gIdx].rules.removeAll { ids.contains($0.id) }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        setFeedback("Removed \(ids.count) rule(s)")
+    }
+
+    func addPresetRules(service: String, toGroup groupID: String) {
+        let presets: [(String, VPNRuleType, String)]
+        switch service {
+        case "Iran (.ir)":
+            presets = [("*.ir", .pattern, "All .ir domains")]
+        case "Google & YouTube":
+            presets = [
+                ("google.com", .domain, "Google"),
+                ("youtube.com", .domain, "YouTube"),
+                ("googlevideo.com", .domain, "YouTube Video"),
+                ("gstatic.com", .domain, "Google Static")
+            ]
+        case "Steam & Gaming":
+            presets = [
+                ("steampowered.com", .domain, "Steam"),
+                ("steamcommunity.com", .domain, "Steam"),
+                ("steamstatic.com", .domain, "Steam CDN"),
+                ("valve.net", .domain, "Valve")
+            ]
+        case "Telegram":
+            presets = [
+                ("telegram.org", .domain, "Telegram"),
+                ("t.me", .domain, "Telegram"),
+                ("91.108.4.0/22", .ipCidr, "Telegram DC"),
+                ("149.154.160.0/20", .ipCidr, "Telegram DC")
+            ]
+        case "Apple & iCloud":
+            presets = [
+                ("apple.com", .domain, "Apple"),
+                ("icloud.com", .domain, "iCloud"),
+                ("mzstatic.com", .domain, "Apple CDN")
+            ]
+        default:
+            presets = []
+        }
+        var added = 0
+        for (target, type, label) in presets {
+            if case .added = addRuleResult(toGroup: groupID, target: target, type: type, label: label) {
+                added += 1
+            }
+        }
+        if added > 0 {
+            setFeedback("Added \(added) \(service) rule(s)")
+        }
+    }
+
+    /// Detects exact duplicate rules across groups, overlapping suffix overrides,
+    /// multiple connected VPNs sharing the same group, and active OpenConnect gateway rules.
+    func detectRoutingConflicts() -> [VPNRoutingConflict] {
+        var conflicts: [VPNRoutingConflict] = []
+        let groups = store.routingGroups
+
+        // 1. Exact duplicate rules enabled across DIFFERENT groups
+        var seenTargets: [String: (group: VPNRoutingGroup, rule: VPNRule)] = [:]
+        for g in groups {
+            for r in g.rules where r.enabled {
+                let key = Self.normalizeRuleTarget(r.target).lowercased()
+                guard !key.isEmpty else { continue }
+                if let prev = seenTargets[key], prev.group.id != g.id {
+                    let winner = (!g.isDirect && prev.group.isDirect) ? g.name : prev.group.name
+                    conflicts.append(VPNRoutingConflict(
+                        id: "dup_\(key)_\(prev.group.id)_\(g.id)",
+                        severity: .error,
+                        title: "Duplicate rule: \(r.target)",
+                        detail: "In both \(prev.group.name) & \(g.name) — \(winner) wins on tie.",
+                        ruleID: r.id,
+                        groupID: g.id,
+                        otherGroupID: prev.group.id
+                    ))
+                } else {
+                    seenTargets[key] = (g, r)
+                }
+            }
+        }
+
+        // 2. Overlapping domain suffix rules across groups (informational override warning)
+        let suffixEntries: [(group: VPNRoutingGroup, rule: VPNRule, suffix: String)] = groups.flatMap { g in
+            g.rules.compactMap { r -> (VPNRoutingGroup, VPNRule, String)? in
+                guard r.enabled,
+                      case .suffix(let s) = SingBoxDomainMatcher.compile(target: r.target, type: r.type) else {
+                    return nil
+                }
+                return (g, r, s)
+            }
+        }
+        for i in suffixEntries.indices {
+            let a = suffixEntries[i]
+            for j in suffixEntries.indices where i != j {
+                let b = suffixEntries[j]
+                guard a.group.id != b.group.id else { continue }
+                if a.suffix.count > b.suffix.count && a.suffix.hasSuffix(".\(b.suffix)") {
+                    conflicts.append(VPNRoutingConflict(
+                        id: "ovr_\(a.rule.id)_\(b.rule.id)",
+                        severity: .warning,
+                        title: "\(a.rule.target) overrides \(b.rule.target)",
+                        detail: "More specific rule in \(a.group.name) beats \(b.group.name).",
+                        ruleID: a.rule.id,
+                        groupID: a.group.id,
+                        otherGroupID: b.group.id
+                    ))
+                    break
+                }
+            }
+        }
+
+        // 3. Multiple simultaneously connected VPNs assigned to the same group
+        for g in groups where !g.isDirect {
+            let live = activeConnections(inGroup: g.id)
+            if live.count > 1 {
+                let owner = activeOwnerConnection(forGroup: g.id)
+                let standbyNames = live.filter { $0.serverID != owner?.serverID }.map(\.slotLabel).joined(separator: ", ")
+                conflicts.append(VPNRoutingConflict(
+                    id: "shared_\(g.id)",
+                    severity: .warning,
+                    title: "\(live.count) connected VPNs in \(g.name)",
+                    detail: "\(owner?.slotLabel ?? "V1") owns traffic; \(standbyNames) is standby fallback.",
+                    groupID: g.id
+                ))
+            }
+        }
+
+        // 4. Rule matching an active OpenConnect / FortiClient gateway host
+        let activeOC = activeConnections.filter { $0.kind == "openconnect" }
+        for oc in activeOC {
+            guard let srv = allServers.first(where: { $0.id == oc.serverID }),
+                  let gwHost = Self.resolveIPv4Host(from: srv.address) ?? (srv.address.isEmpty ? nil : srv.address.lowercased()) else {
+                continue
+            }
+            for g in groups {
+                for r in g.rules where r.enabled {
+                    let t = Self.normalizeRuleTarget(r.target).lowercased()
+                    if t == gwHost || t == srv.address.lowercased() {
+                        conflicts.append(VPNRoutingConflict(
+                            id: "gw_\(oc.serverID)_\(r.id)",
+                            severity: .warning,
+                            title: "Gateway auto-protected: \(srv.address)",
+                            detail: "\(oc.slotLabel)'s gateway ignores rule in \(g.name) to prevent loops.",
+                            ruleID: r.id,
+                            groupID: g.id
+                        ))
+                    }
+                }
+            }
+        }
+
+        return conflicts
+    }
+
+    /// Returns any higher-specificity or duplicate conflict note for a specific rule row.
+    func conflictNote(for rule: VPNRule, inGroup groupID: String) -> (text: String, isError: Bool)? {
+        guard rule.enabled else { return nil }
+        let key = Self.normalizeRuleTarget(rule.target).lowercased()
+        for g in store.routingGroups where g.id != groupID {
+            for other in g.rules where other.enabled {
+                if Self.normalizeRuleTarget(other.target).lowercased() == key {
+                    return ("Dup in \(g.name)", true)
+                }
+            }
+        }
+        if case .suffix(let sub) = SingBoxDomainMatcher.compile(target: rule.target, type: rule.type) {
+            var bestBase: (groupName: String, suffix: String)? = nil
+            for g in store.routingGroups where g.id != groupID {
+                for other in g.rules where other.enabled {
+                    guard case .suffix(let base) = SingBoxDomainMatcher.compile(target: other.target, type: other.type) else { continue }
+                    if sub.count > base.count && sub.hasSuffix(".\(base)") {
+                        if bestBase == nil || base.count > (bestBase?.suffix.count ?? 0) {
+                            bestBase = (g.name, base)
+                        }
+                    }
+                }
+            }
+            if let bestBase {
+                return ("Overrides *.\(bestBase.suffix) (\(bestBase.groupName))", false)
+            }
+        }
+        return nil
     }
 
     func saveStore() {
@@ -1774,7 +2280,9 @@ esac
         isRefreshingBypass = true
         setFeedback("Refreshing DNS & bypass IPs…")
 
-        let rulesSnapshot = (activeRules + store.secondaryRules).filter(\.enabled)
+        let rulesSnapshot: [VPNRule] = store.routingGroups.isEmpty
+            ? (activeRules + store.secondaryRules).filter(\.enabled)
+            : store.routingGroups.flatMap(\.rules).filter(\.enabled)
         let hasGoogleService = rulesSnapshot.contains { $0.target.lowercased() == "service:google" }
 
         if hasGoogleService {
@@ -1848,7 +2356,8 @@ esac
             return
         }
 
-        let enabledRules = store.bypassRules.filter(\.enabled)
+        let enabledRules: [VPNRule] = routingGroup(id: VPNRoutingGroup.directGroupID)?.rules.filter(\.enabled)
+            ?? store.bypassRules.filter(\.enabled)
         let cachedResolved = resolvedIPsByRuleID
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1933,7 +2442,8 @@ esac
         return ips
     }
 
-    func addGoogleServiceRule() {
+    func addGoogleServiceRule(toGroup groupID: String? = nil) {
+        let destGroup = groupID ?? (effectiveDefaultRouteGroupID == VPNRoutingGroup.directGroupID ? VPNRoutingGroup.generalGroupID : VPNRoutingGroup.directGroupID)
         setFeedback("Downloading Google & YouTube IP ranges…")
         VPNRuleServices.fetchGoogleRanges { [weak self] ranges, error in
             guard let self else { return }
@@ -1941,38 +2451,39 @@ esac
                 self.setFeedback(error, isError: true)
                 return
             }
-            let existing = Set(self.activeRules.map { $0.target.lowercased() })
-            if !existing.contains("service:google") {
-                self.addRule(target: "service:google", type: .service, label: "Google & YouTube (\(ranges.count) IPv4 ranges)")
-            }
+            _ = self.addRuleResult(toGroup: destGroup, target: "service:google", type: .service, label: "Google & YouTube (\(ranges.count) IPv4 ranges)")
             self.setFeedback("Google & YouTube ready (\(ranges.count) IPv4 ranges)")
         }
     }
 
-    func addSDRPopRules(_ pop: SDRPop) {
-        let existing = Set(activeRules.map { $0.target.lowercased() })
+    func addSDRPopRules(_ pop: SDRPop, toGroup groupID: String? = nil) {
+        let destGroup = groupID ?? (effectiveDefaultRouteGroupID == VPNRoutingGroup.directGroupID ? VPNRoutingGroup.generalGroupID : VPNRoutingGroup.directGroupID)
         var added = 0
-        for cidr in pop.cidrs where !existing.contains(cidr.lowercased()) {
-            addRule(target: cidr, type: .ipCidr, label: "Dota 2 SDR · \(pop.label)")
-            added += 1
+        for cidr in pop.cidrs {
+            if case .added = addRuleResult(toGroup: destGroup, target: cidr, type: .ipCidr, label: "Dota 2 SDR · \(pop.label)") {
+                added += 1
+            }
         }
         setFeedback("Added \(added) SDR subnets for \(pop.code)")
     }
 
     @discardableResult
-    func addAllMissingSDRRules(from pops: [SDRPop]) -> Int {
-        var existing = Set(activeRules.map { Self.normalizeRuleTarget($0.target).lowercased() })
+    func addAllMissingSDRRules(from pops: [SDRPop], toGroup groupID: String? = nil) -> Int {
+        let destGroup = groupID ?? (effectiveDefaultRouteGroupID == VPNRoutingGroup.directGroupID ? VPNRoutingGroup.generalGroupID : VPNRoutingGroup.directGroupID)
+        guard let gIdx = store.routingGroups.firstIndex(where: { $0.id == destGroup }) else { return 0 }
+        var existing = Set(store.routingGroups[gIdx].rules.map { Self.normalizeRuleTarget($0.target).lowercased() })
         var added = 0
         for pop in pops {
             for cidr in pop.cidrs {
                 let key = cidr.lowercased()
                 if !existing.contains(key) {
-                    let rule = VPNRule(target: cidr, type: .ipCidr, label: "dota2 relay \(pop.label)")
-                    if store.mode == .vpnDefault {
-                        store.bypassRules.append(rule)
-                    } else {
-                        store.vpnRules.append(rule)
-                    }
+                    let rule = VPNRule(
+                        target: cidr,
+                        type: .ipCidr,
+                        label: "dota2 relay \(pop.label)",
+                        routeTarget: store.routingGroups[gIdx].isDirect ? .direct : .primary
+                    )
+                    store.routingGroups[gIdx].rules.append(rule)
                     existing.insert(key)
                     added += 1
                 }
@@ -2508,13 +3019,31 @@ esac
                 return
             }
             ensureConfigDir()
-            let configObj = VPNURIParser.buildSingBoxConfig(
-                server: server,
-                mode: store.mode,
-                bypassRules: store.bypassRules,
-                vpnRules: store.vpnRules,
-                secondaryRules: store.secondaryRules
-            )
+            let configObj: [String: Any]
+            if !store.routingGroups.isEmpty {
+                let soloSpec = VPNURIParser.VPNConnectionSpec(
+                    server: server,
+                    outboundTag: "vpn_1",
+                    dnsTag: "remote_1",
+                    upstream: .systemNetwork,
+                    bindInterface: nil,
+                    isDefault: true
+                )
+                configObj = VPNURIParser.buildGroupSingBoxConfig(
+                    connections: [soloSpec],
+                    routingGroups: store.routingGroups,
+                    serverGroupIDs: store.serverGroupIDs,
+                    defaultRouteGroupID: effectiveDefaultRouteGroupID
+                )
+            } else {
+                configObj = VPNURIParser.buildSingBoxConfig(
+                    server: server,
+                    mode: store.mode,
+                    bypassRules: store.bypassRules,
+                    vpnRules: store.vpnRules,
+                    secondaryRules: store.secondaryRules
+                )
+            }
             guard let data = try? JSONSerialization.data(withJSONObject: configObj, options: [.prettyPrinted]) else {
                 isBusy = false
                 setFeedback("Failed to build sing-box config", isError: true)
@@ -2908,13 +3437,23 @@ esac
         hasPendingRuleChanges = false
         ensureConfigDir()
 
-        var configObj = VPNURIParser.buildMultiSingBoxConfig(
-            connections: specs,
-            mode: store.mode,
-            bypassRules: store.bypassRules,
-            vpnRules: store.vpnRules,
-            secondaryRules: store.secondaryRules
-        )
+        var configObj: [String: Any]
+        if !store.routingGroups.isEmpty {
+            configObj = VPNURIParser.buildGroupSingBoxConfig(
+                connections: specs,
+                routingGroups: store.routingGroups,
+                serverGroupIDs: store.serverGroupIDs,
+                defaultRouteGroupID: effectiveDefaultRouteGroupID
+            )
+        } else {
+            configObj = VPNURIParser.buildMultiSingBoxConfig(
+                connections: specs,
+                mode: store.mode,
+                bypassRules: store.bypassRules,
+                vpnRules: store.vpnRules,
+                secondaryRules: store.secondaryRules
+            )
+        }
 
         // Optional pre-route for an OpenConnect/FortiClient VPN currently connecting *through* a parent VPN
         if let extra = extraGatewayRoute,

@@ -577,6 +577,79 @@ enum VPNConnectionHealth: Equatable {
     }
 }
 
+/// A named routing group that owns a list of URL/domain/pattern/IP rules.
+/// Any VPN server assigned to this group automatically handles its traffic when connected.
+struct VPNRoutingGroup: Identifiable, Codable, Equatable {
+    static let directGroupID = "direct"
+    static let generalGroupID = "general"
+    static let vpn2GroupID = "vpn2"
+
+    static let presetColorHexes: [String] = ["06b6d4", "a855f7", "f97316", "ec4899", "3b82f6", "10b981", "eab308"]
+
+    var id: String = UUID().uuidString
+    var name: String
+    var colorHex: String = "06b6d4"
+    var isBuiltIn: Bool = false
+    var isDirect: Bool = false
+    var rules: [VPNRule] = []
+    /// When multiple connected VPNs share this group, this server owns the group's traffic.
+    var activeOwnerServerID: String? = nil
+
+    var accentColor: Color {
+        if isDirect { return .green }
+        return Self.color(fromHex: colorHex)
+    }
+
+    static func color(fromHex hex: String) -> Color {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        guard Scanner(string: cleaned).scanHexInt64(&int), cleaned.count == 6 else {
+            return .cyan
+        }
+        let r = Double((int >> 16) & 0xFF) / 255.0
+        let g = Double((int >> 8) & 0xFF) / 255.0
+        let b = Double(int & 0xFF) / 255.0
+        return Color(red: r, green: g, blue: b)
+    }
+
+    static func makeDirectGroup(rules: [VPNRule] = []) -> VPNRoutingGroup {
+        VPNRoutingGroup(
+            id: directGroupID,
+            name: "Direct / Bypass",
+            colorHex: "10b981",
+            isBuiltIn: true,
+            isDirect: true,
+            rules: rules
+        )
+    }
+
+    static func makeGeneralGroup(rules: [VPNRule] = []) -> VPNRoutingGroup {
+        VPNRoutingGroup(
+            id: generalGroupID,
+            name: "General VPN",
+            colorHex: "06b6d4",
+            isBuiltIn: true,
+            isDirect: false,
+            rules: rules
+        )
+    }
+}
+
+enum VPNConflictSeverity: Equatable {
+    case error
+    case warning
+}
+
+struct VPNRoutingConflict: Identifiable, Equatable {
+    var id: String
+    var severity: VPNConflictSeverity
+    var title: String
+    var detail: String
+    var ruleID: String? = nil
+    var groupID: String? = nil
+    var otherGroupID: String? = nil
+}
+
 struct VPNStoreData: Codable {
     var servers: [VPNServerConfig] = []
     var subscriptions: [VPNSubscription] = []
@@ -584,6 +657,10 @@ struct VPNStoreData: Codable {
     var bypassRules: [VPNRule] = []
     var vpnRules: [VPNRule] = []
     var secondaryRules: [VPNRule] = []
+    var routingGroups: [VPNRoutingGroup] = []
+    var serverGroupIDs: [String: String] = [:]
+    /// Which group handles all unmatched default traffic (`"direct"` or any VPN group ID).
+    var defaultRouteGroupID: String? = nil
     var selectedServerID: String? = nil
     var secondaryServerID: String? = nil
     var defaultServerID: String? = nil
@@ -605,6 +682,9 @@ struct VPNStoreData: Codable {
         bypassRules = try c.decodeIfPresent([VPNRule].self, forKey: .bypassRules) ?? []
         vpnRules = try c.decodeIfPresent([VPNRule].self, forKey: .vpnRules) ?? []
         secondaryRules = try c.decodeIfPresent([VPNRule].self, forKey: .secondaryRules) ?? []
+        routingGroups = try c.decodeIfPresent([VPNRoutingGroup].self, forKey: .routingGroups) ?? []
+        serverGroupIDs = try c.decodeIfPresent([String: String].self, forKey: .serverGroupIDs) ?? [:]
+        defaultRouteGroupID = try c.decodeIfPresent(String.self, forKey: .defaultRouteGroupID)
         selectedServerID = try c.decodeIfPresent(String.self, forKey: .selectedServerID)
         secondaryServerID = try c.decodeIfPresent(String.self, forKey: .secondaryServerID)
         defaultServerID = try c.decodeIfPresent(String.self, forKey: .defaultServerID)

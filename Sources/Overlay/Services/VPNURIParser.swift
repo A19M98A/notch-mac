@@ -652,6 +652,333 @@ enum VPNURIParser {
         ]
     }
 
+    /// Builds a unified sing-box configuration directly from Routing Groups, server-to-group assignments,
+    /// and a Global Default Route group (`"direct"` or any VPN group ID).
+    static func buildGroupSingBoxConfig(
+        connections: [VPNConnectionSpec],
+        routingGroups: [VPNRoutingGroup],
+        serverGroupIDs: [String: String],
+        defaultRouteGroupID: String
+    ) -> [String: Any] {
+        guard !connections.isEmpty else {
+            return [
+                "log": ["level": "warn"],
+                "dns": ["servers": [["tag": "local", "type": "local"]], "final": "local"],
+                "inbounds": [["type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "auto_route": true, "strict_route": false]],
+                "outbounds": [["type": "direct", "tag": "direct"]],
+                "route": ["auto_detect_interface": true, "default_domain_resolver": ["server": "local"], "final": "direct", "rules": []]
+            ]
+        }
+
+        var specByServerID: [String: VPNConnectionSpec] = [:]
+        for c in connections {
+            specByServerID[c.server.id] = c
+        }
+
+        func safeParentSpec(for spec: VPNConnectionSpec) -> VPNConnectionSpec? {
+            guard case .vpn(let startParentID) = spec.upstream,
+                  startParentID != spec.server.id,
+                  let parent = specByServerID[startParentID] else {
+                return nil
+            }
+            var visited: Set<String> = [spec.server.id]
+            var cursor: VPNConnectionSpec? = parent
+            while let cur = cursor {
+                if !visited.insert(cur.server.id).inserted { return nil }
+                if case .vpn(let nextID) = cur.upstream {
+                    cursor = specByServerID[nextID]
+                } else {
+                    break
+                }
+            }
+            return parent
+        }
+
+        var outbounds: [[String: Any]] = []
+        var dnsServers: [[String: Any]] = []
+        var externalGatewayRoutes: [(host: String, isIPv4: Bool, outboundTag: String, dnsTag: String)] = []
+
+        for spec in connections {
+            let parent = safeParentSpec(for: spec)
+            var out: [String: Any]
+            if let bindIface = spec.bindInterface, !bindIface.isEmpty {
+                out = ["type": "direct", "tag": spec.outboundTag, "bind_interface": bindIface]
+                if let host = extractCleanGatewayHost(from: spec.server.address) {
+                    let isIPv4 = VPNService.isValidIPOrCIDR(host) && !host.contains("/") && !host.contains(":")
+                    externalGatewayRoutes.append((
+                        host: host,
+                        isIPv4: isIPv4,
+                        outboundTag: parent?.outboundTag ?? "direct",
+                        dnsTag: parent?.dnsTag ?? "local"
+                    ))
+                }
+            } else {
+                out = buildOutbound(for: spec.server)
+                out["tag"] = spec.outboundTag
+                if let parent {
+                    out["detour"] = parent.outboundTag
+                }
+            }
+            outbounds.append(out)
+            dnsServers.append([
+                "tag": spec.dnsTag,
+                "type": "tcp",
+                "server": "1.1.1.1",
+                "detour": spec.outboundTag
+            ])
+        }
+        outbounds.append(["type": "direct", "tag": "direct"])
+        dnsServers.append(["tag": "local", "type": "local"])
+
+        // Resolve the active owner connection for every VPN group.
+        func groupID(for serverID: String) -> String {
+            serverGroupIDs[serverID] ?? VPNRoutingGroup.generalGroupID
+        }
+
+        var ownerByGroupID: [String: VPNConnectionSpec] = [:]
+        for group in routingGroups where !group.isDirect {
+            if let preferredID = group.activeOwnerServerID,
+               let live = specByServerID[preferredID],
+               groupID(for: preferredID) == group.id {
+                ownerByGroupID[group.id] = live
+                continue
+            }
+            let members = connections.filter { groupID(for: $0.server.id) == group.id }
+            if let picked = members.first(where: \.isDefault) ?? members.first {
+                ownerByGroupID[group.id] = picked
+            }
+        }
+
+        // Resolve the Global Default (`final`) outbound.
+        let fallbackVPNSpec = connections.first(where: \.isDefault) ?? connections[0]
+        let finalIsDirect = (defaultRouteGroupID == VPNRoutingGroup.directGroupID)
+        let finalVPNSpec: VPNConnectionSpec = ownerByGroupID[defaultRouteGroupID] ?? fallbackVPNSpec
+        let finalOutboundTag = finalIsDirect ? "direct" : finalVPNSpec.outboundTag
+        let finalDNSTag = finalIsDirect ? "local" : finalVPNSpec.dnsTag
+
+        struct ResolvedTarget: Equatable {
+            let outboundTag: String
+            let dnsTag: String
+            let priority: Int // 3 = non-default VPN group, 2 = default VPN group, 1 = direct
+        }
+
+        let directTarget = ResolvedTarget(outboundTag: "direct", dnsTag: "local", priority: 1)
+        let defaultFallbackTarget = ResolvedTarget(
+            outboundTag: finalOutboundTag,
+            dnsTag: finalDNSTag,
+            priority: finalIsDirect ? 1 : 2
+        )
+
+        func target(for group: VPNRoutingGroup) -> ResolvedTarget {
+            if group.isDirect {
+                return directTarget
+            }
+            if let owner = ownerByGroupID[group.id] {
+                let isDefOwner = (!finalIsDirect && owner.outboundTag == finalOutboundTag)
+                return ResolvedTarget(outboundTag: owner.outboundTag, dnsTag: owner.dnsTag, priority: isDefOwner ? 2 : 3)
+            }
+            // Group's VPN is offline -> fall back to Global Default route.
+            return defaultFallbackTarget
+        }
+
+        struct DomainEntry {
+            enum Kind: Int { case suffix = 0, keyword = 1, regex = 2 }
+            let kind: Kind
+            let value: String
+            let specificity: Int
+            let target: ResolvedTarget
+        }
+
+        struct CIDREntry {
+            let cidr: String
+            let prefixLen: Int
+            let target: ResolvedTarget
+        }
+
+        func cidrPrefixLen(_ cidr: String) -> Int {
+            guard let slash = cidr.firstIndex(of: "/"),
+                  let n = Int(cidr[cidr.index(after: slash)...]) else {
+                return 32
+            }
+            return n
+        }
+
+        var domainEntries: [DomainEntry] = []
+        var vpnCIDREntries: [CIDREntry] = []
+        var directCIDREntries: [CIDREntry] = []
+
+        for group in routingGroups {
+            let resolved = target(for: group)
+            for rule in group.rules where rule.enabled {
+                let t = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { continue }
+
+                if rule.type == .service || t.lowercased().hasPrefix("service:") {
+                    let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
+                    for r in VPNRuleServices.cachedRanges(for: key) {
+                        let entry = CIDREntry(cidr: r, prefixLen: cidrPrefixLen(r), target: resolved)
+                        if resolved.outboundTag == "direct" {
+                            directCIDREntries.append(entry)
+                        } else {
+                            vpnCIDREntries.append(entry)
+                        }
+                    }
+                } else if rule.type == .ipCidr && VPNService.isValidIPOrCIDR(t) {
+                    let norm = t.contains("/") ? t : "\(t)/32"
+                    let entry = CIDREntry(cidr: norm, prefixLen: cidrPrefixLen(norm), target: resolved)
+                    if resolved.outboundTag == "direct" {
+                        directCIDREntries.append(entry)
+                    } else {
+                        vpnCIDREntries.append(entry)
+                    }
+                } else if let matcher = SingBoxDomainMatcher.compile(
+                    target: VPNService.normalizeRuleTarget(t),
+                    type: rule.type == .ipCidr ? .domain : rule.type
+                ) {
+                    switch matcher {
+                    case .suffix(let s):
+                        domainEntries.append(DomainEntry(kind: .suffix, value: s, specificity: s.count, target: resolved))
+                    case .keyword(let kw):
+                        domainEntries.append(DomainEntry(kind: .keyword, value: kw, specificity: kw.count, target: resolved))
+                    case .regex(let rx):
+                        domainEntries.append(DomainEntry(kind: .regex, value: rx, specificity: rx.count, target: resolved))
+                    }
+                }
+            }
+        }
+
+        var dnsRules: [[String: Any]] = []
+        var routeRules: [[String: Any]] = [
+            ["action": "sniff"],
+            ["protocol": "dns", "action": "hijack-dns"],
+            ["port": 53, "action": "hijack-dns"]
+        ]
+
+        // 1. External OpenConnect/FortiClient gateway routes FIRST (zero self-loop!)
+        for gw in externalGatewayRoutes {
+            if gw.isIPv4 {
+                routeRules.append(["ip_cidr": ["\(gw.host)/32"], "outbound": gw.outboundTag])
+            } else {
+                dnsRules.append(["domain": [gw.host], "server": gw.dnsTag])
+                routeRules.append(["domain": [gw.host], "outbound": gw.outboundTag])
+            }
+        }
+
+        // 2. Domain rules sorted by exact specificity across ALL groups (longest match wins; VPN > Direct on tie)
+        func emitDomainKind(_ kind: DomainEntry.Kind, fieldName: String) {
+            var bestMap: [String: DomainEntry] = [:]
+            for e in domainEntries where e.kind == kind {
+                if let existing = bestMap[e.value] {
+                    if e.target.priority > existing.target.priority {
+                        bestMap[e.value] = e
+                    }
+                } else {
+                    bestMap[e.value] = e
+                }
+            }
+            let sorted = bestMap.values.sorted { a, b in
+                if a.specificity != b.specificity { return a.specificity > b.specificity }
+                if a.target.priority != b.target.priority { return a.target.priority > b.target.priority }
+                return a.value < b.value
+            }
+            var curTarget: ResolvedTarget? = nil
+            var curValues: [String] = []
+            func flush() {
+                guard let tgt = curTarget, !curValues.isEmpty else { return }
+                dnsRules.append([fieldName: curValues, "server": tgt.dnsTag])
+                routeRules.append([fieldName: curValues, "outbound": tgt.outboundTag])
+                curValues.removeAll()
+            }
+            for e in sorted {
+                if curTarget != e.target {
+                    flush()
+                    curTarget = e.target
+                }
+                curValues.append(e.value)
+            }
+            flush()
+        }
+
+        emitDomainKind(.suffix, fieldName: "domain_suffix")
+        emitDomainKind(.regex, fieldName: "domain_regex")
+        emitDomainKind(.keyword, fieldName: "domain_keyword")
+
+        // 3. CIDR rules sorted by longest prefix first
+        func emitCIDRs(_ list: [CIDREntry]) {
+            var bestMap: [String: CIDREntry] = [:]
+            for e in list {
+                if let ex = bestMap[e.cidr] {
+                    if e.target.priority > ex.target.priority { bestMap[e.cidr] = e }
+                } else {
+                    bestMap[e.cidr] = e
+                }
+            }
+            let sorted = bestMap.values.sorted { a, b in
+                if a.prefixLen != b.prefixLen { return a.prefixLen > b.prefixLen }
+                if a.target.priority != b.target.priority { return a.target.priority > b.target.priority }
+                return a.cidr < b.cidr
+            }
+            var curTarget: ResolvedTarget? = nil
+            var curValues: [String] = []
+            func flush() {
+                guard let tgt = curTarget, !curValues.isEmpty else { return }
+                routeRules.append(["ip_cidr": curValues, "outbound": tgt.outboundTag])
+                curValues.removeAll()
+            }
+            for e in sorted {
+                if curTarget != e.target {
+                    flush()
+                    curTarget = e.target
+                }
+                curValues.append(e.cidr)
+            }
+            flush()
+        }
+
+        emitCIDRs(vpnCIDREntries)
+
+        // ISP DNS sinkhole protection before `ip_is_private: true`
+        let sinkholeOut = finalIsDirect ? fallbackVPNSpec.outboundTag : finalOutboundTag
+        routeRules.append(["ip_cidr": ["10.10.34.34/32", "10.10.34.35/32", "10.10.34.36/32"], "outbound": sinkholeOut])
+        routeRules.append(["ip_is_private": true, "outbound": "direct"])
+
+        emitCIDRs(directCIDREntries)
+
+        // Reject QUIC/UDP 443 when the default outbound cannot carry UDP
+        if !finalIsDirect && finalVPNSpec.bindInterface == nil && (finalVPNSpec.server.proto == .ssh || finalVPNSpec.server.proto == .http) {
+            routeRules.append(["network": "udp", "port": 443, "action": "reject"])
+        }
+
+        var dnsConfig: [String: Any] = [
+            "servers": dnsServers,
+            "final": finalDNSTag
+        ]
+        if !dnsRules.isEmpty {
+            dnsConfig["rules"] = dnsRules
+        }
+
+        return [
+            "log": ["level": "warn"],
+            "dns": dnsConfig,
+            "inbounds": [
+                [
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": ["172.19.0.1/30"],
+                    "auto_route": true,
+                    "strict_route": false
+                ]
+            ],
+            "outbounds": outbounds,
+            "route": [
+                "auto_detect_interface": true,
+                "default_domain_resolver": ["server": "local"],
+                "final": finalOutboundTag,
+                "rules": routeRules
+            ]
+        ]
+    }
+
     private static func extractCleanGatewayHost(from rawAddress: String) -> String? {
         var rawHost = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         if let schemeRange = rawHost.range(of: "://") {
