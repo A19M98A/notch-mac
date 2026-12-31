@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_NAME="Overlay"
 APP_NAME="v2v"
-VERSION="${VERSION:-1.4.25}"
+VERSION="${VERSION:-1.4.26}"
 BUILD_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 RELEASE_ZIP="$BUILD_DIR/v2v-$VERSION-macOS-Universal.zip"

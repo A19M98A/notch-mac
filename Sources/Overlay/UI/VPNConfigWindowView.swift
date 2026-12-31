@@ -1044,7 +1044,7 @@ struct VPNConfigWindowView: View {
         let defaultGroupName: String = vpnService.routingGroup(id: defaultGroupID)?.name ?? "Default"
 
         return VStack(alignment: .leading, spacing: 9) {
-            // 1. Global Default Network Selector ("All unmatched traffic → which group / Direct?")
+            // 1. Global Default Network Selector ("All unmatched traffic → which group / Direct?") — stays pinned
             GlobalDefaultRouteCard(
                 groups: groups,
                 defaultGroupID: defaultGroupID,
@@ -1066,148 +1066,157 @@ struct VPNConfigWindowView: View {
                 onApply: { vpnService.refreshBypassAndIPs() }
             )
 
-            // 2. Real-Time Conflict Banner (shown only when conflicts/overlaps/shared groups exist)
-            if !conflicts.isEmpty {
-                RoutingConflictBanner(
-                    conflicts: conflicts,
-                    isExpanded: $showConflictDetails,
-                    onJumpToGroup: { gid in
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            selectedGroupID = gid
-                            selectedRuleCategory = "All"
-                        }
+            // Everything below scrolls cleanly together so expanding Routing Check never hides the rules list
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 9) {
+                    // 2. Real-Time Conflict Banner (shown only when conflicts/overlaps/shared groups exist)
+                    if !conflicts.isEmpty {
+                        RoutingConflictBanner(
+                            conflicts: conflicts,
+                            isExpanded: $showConflictDetails,
+                            onJumpToConflict: { conflict in
+                                guard let gid = conflict.groupID else { return }
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    selectedGroupID = gid
+                                    selectedRuleCategory = "All"
+                                    if let rid = conflict.ruleID,
+                                       let rule = vpnService.routingGroup(id: gid)?.rules.first(where: { $0.id == rid }) {
+                                        ruleSearchText = rule.target
+                                    }
+                                }
+                            }
+                        )
                     }
-                )
-            }
 
-            // 3. Scrollable Routing Group Tabs + [+ Group] + Overflow Menu
-            HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(groups) { grp in
-                            groupTabPill(grp, isSelected: grp.id == currentGroup.id)
+                    // 3. Scrollable Routing Group Tabs + [+ Group] + Overflow Menu
+                    HStack(spacing: 6) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                ForEach(groups) { grp in
+                                    groupTabPill(grp, isSelected: grp.id == currentGroup.id)
+                                }
+                                Button {
+                                    editingGroupID = nil
+                                    groupDraftName = ""
+                                    groupDraftColorHex = VPNRoutingGroup.presetColorHexes[groups.count % VPNRoutingGroup.presetColorHexes.count]
+                                    showGroupEditorSheet = true
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                        Text("Group")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Create a new Routing Group (e.g. Uni, Work, Gaming)")
+                            }
+                            .padding(3)
                         }
-                        Button {
-                            editingGroupID = nil
-                            groupDraftName = ""
-                            groupDraftColorHex = VPNRoutingGroup.presetColorHexes[groups.count % VPNRoutingGroup.presetColorHexes.count]
-                            showGroupEditorSheet = true
+                        .background(Capsule().fill(Color.white.opacity(0.05)))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.07), lineWidth: 1))
+
+                        Menu {
+                            Button("Enable Visible (\(visibleRules.count))") {
+                                vpnService.setGroupRulesEnabled(visibleRules, inGroup: currentGroup.id, enabled: true)
+                            }
+                            Button("Disable Visible (\(visibleRules.count))") {
+                                vpnService.setGroupRulesEnabled(visibleRules, inGroup: currentGroup.id, enabled: false)
+                            }
+                            if shouldGroup {
+                                Divider()
+                                Button("Collapse All Categories") {
+                                    collapsedRuleCategories = Set(groupedFilteredRules.map(\.category))
+                                }
+                                Button("Expand All Categories") {
+                                    collapsedRuleCategories.removeAll()
+                                }
+                            }
+                            Divider()
+                            Button("Export Backup JSON…") { vpnService.exportJSONWithDialog() }
+                            Button("Import Backup JSON…") { vpnService.importJSONWithDialog() }
+                            Divider()
+                            Button("Delete Disabled", role: .destructive) {
+                                let disabled = allRules.filter { !$0.enabled }
+                                vpnService.deleteGroupRules(disabled, inGroup: currentGroup.id)
+                            }
+                            Button("Delete Visible (\(visibleRules.count))", role: .destructive) {
+                                vpnService.deleteGroupRules(visibleRules, inGroup: currentGroup.id)
+                            }
                         } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                Text("Group")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.white.opacity(0.08)))
-                            .foregroundStyle(.white.opacity(0.8))
-                            .contentShape(Capsule())
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .frame(width: 26, height: 26)
+                                .background(Circle().fill(Color.white.opacity(0.07)))
+                                .overlay(Circle().stroke(Color.white.opacity(0.07), lineWidth: 1))
+                                .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
-                        .help("Create a new Routing Group (e.g. Uni, Work, Gaming)")
-                    }
-                    .padding(3)
-                }
-                .background(Capsule().fill(Color.white.opacity(0.05)))
-                .overlay(Capsule().stroke(Color.white.opacity(0.07), lineWidth: 1))
-
-                Menu {
-                    Button("Enable Visible (\(visibleRules.count))") {
-                        vpnService.setGroupRulesEnabled(visibleRules, inGroup: currentGroup.id, enabled: true)
-                    }
-                    Button("Disable Visible (\(visibleRules.count))") {
-                        vpnService.setGroupRulesEnabled(visibleRules, inGroup: currentGroup.id, enabled: false)
-                    }
-                    if shouldGroup {
-                        Divider()
-                        Button("Collapse All Categories") {
-                            collapsedRuleCategories = Set(groupedFilteredRules.map(\.category))
-                        }
-                        Button("Expand All Categories") {
-                            collapsedRuleCategories.removeAll()
-                        }
-                    }
-                    Divider()
-                    Button("Export Backup JSON…") { vpnService.exportJSONWithDialog() }
-                    Button("Import Backup JSON…") { vpnService.importJSONWithDialog() }
-                    Divider()
-                    Button("Delete Disabled", role: .destructive) {
-                        let disabled = allRules.filter { !$0.enabled }
-                        vpnService.deleteGroupRules(disabled, inGroup: currentGroup.id)
-                    }
-                    Button("Delete Visible (\(visibleRules.count))", role: .destructive) {
-                        vpnService.deleteGroupRules(visibleRules, inGroup: currentGroup.id)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.white.opacity(0.07)))
-                        .overlay(Circle().stroke(Color.white.opacity(0.07), lineWidth: 1))
-                        .contentShape(Circle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Bulk actions & JSON backup")
-            }
-            .padding(.horizontal, 18)
-
-            // 4. Selected Group Header Card (owner, standby, offline fallback, assign VPN, rename/delete)
-            groupSummaryCard(currentGroup, defaultGroupName: defaultGroupName)
-
-            // 5. Smart Add URL / Pattern / IP Bar (adds into the selected group)
-            smartAddRuleBar(isSecondaryScope: !isDirectGroup)
-
-            // 6. Compact Filter Toolbar
-            if !allRules.isEmpty {
-                ruleFilterToolbar(allCount: allRules.count)
-            }
-
-            // 7. Rules List / Empty State
-            if allRules.isEmpty {
-                rulesEmptyState(isSecondaryScope: !isDirectGroup)
-            } else if visibleRules.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.38))
-                    Text("No matching rules in \(currentGroup.name)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.72))
-                    Button("Clear Filters") {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            selectedRuleCategory = "All"
-                            selectedRuleKindFilter = .all
-                            ruleSearchText = ""
-                        }
-                    }
-                    .font(.system(size: 10.5, weight: .bold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(Color.cyan.opacity(0.18)))
-                    .foregroundStyle(.cyan)
-                    .buttonStyle(.plain)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: shouldGroup ? 10 : 5) {
-                        if shouldGroup {
-                            ForEach(groupedFilteredRules, id: \.category) { cat in
-                                ruleCategoryGroupView(category: cat.category, rules: cat.rules)
-                            }
-                        } else {
-                            ForEach(visibleRules) { rule in
-                                makeRuleRow(rule, isSecondaryScope: !isDirectGroup, showCategoryPill: selectedRuleCategory == "All")
-                            }
-                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("Bulk actions & JSON backup")
                     }
                     .padding(.horizontal, 18)
-                    .padding(.bottom, 8)
+
+                    // 4. Selected Group Header Card (owner, standby, offline fallback, assign VPN, rename/delete)
+                    groupSummaryCard(currentGroup, defaultGroupName: defaultGroupName)
+
+                    // 5. Smart Add URL / Pattern / IP Bar (adds into the selected group)
+                    smartAddRuleBar(isSecondaryScope: !isDirectGroup)
+
+                    // 6. Compact Filter Toolbar
+                    if !allRules.isEmpty {
+                        ruleFilterToolbar(allCount: allRules.count)
+                    }
+
+                    // 7. Rules List / Empty State
+                    if allRules.isEmpty {
+                        rulesEmptyState(isSecondaryScope: !isDirectGroup)
+                            .frame(minHeight: 160)
+                    } else if visibleRules.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.38))
+                            Text("No matching rules in \(currentGroup.name)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.72))
+                            Button("Clear Filters") {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    selectedRuleCategory = "All"
+                                    selectedRuleKindFilter = .all
+                                    ruleSearchText = ""
+                                }
+                            }
+                            .font(.system(size: 10.5, weight: .bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.cyan.opacity(0.18)))
+                            .foregroundStyle(.cyan)
+                            .buttonStyle(.plain)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 140)
+                    } else {
+                        LazyVStack(spacing: shouldGroup ? 10 : 5) {
+                            if shouldGroup {
+                                ForEach(groupedFilteredRules, id: \.category) { cat in
+                                    ruleCategoryGroupView(category: cat.category, rules: cat.rules)
+                                }
+                            } else {
+                                ForEach(visibleRules) { rule in
+                                    makeRuleRow(rule, isSecondaryScope: !isDirectGroup, showCategoryPill: selectedRuleCategory == "All")
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 8)
+                    }
                 }
             }
         }
@@ -1391,11 +1400,8 @@ struct VPNConfigWindowView: View {
             if isRuleInputFocused { return accent.opacity(0.65) }
             return isSecondaryScope ? Color.purple.opacity(0.28) : Color.white.opacity(0.11)
         }()
-        let placeholder: String = isSecondaryScope
-            ? "iust.ac.ir, *.iust.ac.ir, or 172.20.0.0/16"
-            : (vpnService.store.mode == .vpnDefault
-                ? "Domain, pattern (*.ir), or IP to bypass VPN 1"
-                : "Domain, pattern (*.ir), or IP via VPN 1")
+        let groupName: String = activeGroup?.name ?? "Group"
+        let placeholder: String = "Add domain, pattern (*.ir), or IP to \(groupName)"
         let typeBg: Color = effectiveNewRuleType.accentColor.opacity(0.20)
         let addBtnBg: Color = inputEmpty ? Color.white.opacity(0.08) : accent.opacity(0.88)
         let addBtnFg: Color = inputEmpty ? Color.white.opacity(0.35) : Color.black
@@ -3488,7 +3494,7 @@ private struct GlobalDefaultRouteCard: View {
 private struct RoutingConflictBanner: View {
     let conflicts: [VPNRoutingConflict]
     @Binding var isExpanded: Bool
-    let onJumpToGroup: (String) -> Void
+    let onJumpToConflict: (VPNRoutingConflict) -> Void
 
     var body: some View {
         let errorCount = conflicts.filter { $0.severity == .error }.count
@@ -3522,36 +3528,39 @@ private struct RoutingConflictBanner: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(conflicts.prefix(6)) { c in
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(c.severity == .error ? Color.red : Color.orange)
-                                .frame(width: 5, height: 5)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(c.title)
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.9))
-                                    .lineLimit(1)
-                                Text(c.detail)
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.white.opacity(0.55))
-                                    .lineLimit(2)
-                            }
-                            Spacer()
-                            if let gid = c.groupID {
-                                Button("Open") { onJumpToGroup(gid) }
-                                    .font(.system(size: 9, weight: .bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(Color.white.opacity(0.10)))
-                                    .foregroundStyle(.white.opacity(0.85))
-                                    .buttonStyle(.plain)
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(conflicts) { c in
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(c.severity == .error ? Color.red : Color.orange)
+                                    .frame(width: 5, height: 5)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(c.title)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.9))
+                                        .lineLimit(1)
+                                    Text(c.detail)
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                        .lineLimit(2)
+                                }
+                                Spacer()
+                                if c.groupID != nil {
+                                    Button("Open") { onJumpToConflict(c) }
+                                        .font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                                        .foregroundStyle(.white.opacity(0.85))
+                                        .buttonStyle(.plain)
+                                }
                             }
                         }
                     }
+                    .padding(.vertical, 2)
                 }
-                .padding(.top, 2)
+                .frame(maxHeight: 150)
             }
         }
         .padding(.horizontal, 10)
