@@ -65,6 +65,7 @@ struct VPNConfigWindowView: View {
 
     // Rules tab state
     @State private var selectedRuleScope: RuleScopeTab = .primary
+    @State private var selectedRuleServerID: String? = nil
     @State private var newRuleTarget: String = ""
     @State private var newRuleLabel: String = ""
     @State private var newRuleTag: String = ""
@@ -108,12 +109,19 @@ struct VPNConfigWindowView: View {
                 )
 
             if let serverToEdit = editingServer {
+                let candidateParents = vpnService.store.servers.filter {
+                    $0.id != serverToEdit.id && $0.proto != .systemVPN
+                        && !vpnService.wouldCreateCycle(serverID: serverToEdit.id, upstream: .vpn(serverID: $0.id))
+                }
                 ServerEditorView(
                     server: serverToEdit,
                     isNew: isEditingNew,
+                    initialUpstream: vpnService.upstream(for: serverToEdit.id),
+                    availableParents: candidateParents,
                     onCancel: { editingServer = nil },
-                    onSave: { updated in
+                    onSave: { updated, chosenUpstream in
                         vpnService.saveServer(updated)
+                        vpnService.setUpstream(chosenUpstream, for: updated.id)
                         editingServer = nil
                     },
                     onDelete: { toDelete in
@@ -410,6 +418,11 @@ struct VPNConfigWindowView: View {
     private var configsListView: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 10) {
+                // 0. Active Connections & Upstream Chain Panel (Multi-VPN)
+                if !vpnService.activeConnections.isEmpty {
+                    activeConnectionsPanel
+                }
+
                 // 1. Local Configs Group
                 let localServers = sorted(vpnService.store.servers.filter { $0.groupID == "local" })
                 groupSection(
@@ -449,6 +462,50 @@ struct VPNConfigWindowView: View {
             .padding(.horizontal, 18)
             .padding(.bottom, 6)
         }
+    }
+
+    private var activeConnectionsPanel: some View {
+        let conns = vpnService.activeConnections.sorted { $0.slotIndex < $1.slotIndex }
+        let multi = conns.count > 1
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "network")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.green)
+                Text(multi ? "Active Connections (\(conns.count))" : "Active Connection")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.9))
+                Spacer()
+                if multi {
+                    Button("Disconnect All") {
+                        vpnService.disconnectAll()
+                    }
+                    .font(.system(size: 9.5, weight: .bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.red.opacity(0.18)))
+                    .foregroundStyle(.red)
+                    .buttonStyle(.plain)
+                    .disabled(vpnService.isBusy)
+                }
+            }
+            .padding(.horizontal, 2)
+
+            ForEach(conns) { conn in
+                ActiveConnectionCardRow(
+                    conn: conn,
+                    upstreamLabel: vpnService.upstreamDisplayName(conn.upstream),
+                    canSetDefault: multi && !conn.isDefault && conn.proto != .systemVPN,
+                    isBusy: vpnService.isBusy,
+                    onSetDefault: { vpnService.setDefaultConnection(serverID: conn.serverID) },
+                    onDisconnect: { vpnService.disconnectConnection(serverID: conn.serverID) }
+                )
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color.green.opacity(0.055)))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.green.opacity(0.22), lineWidth: 1))
     }
 
     @ViewBuilder
@@ -636,14 +693,37 @@ struct VPNConfigWindowView: View {
                         .frame(width: 48)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(srv.displayName)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(srv.proto == .systemVPN ? srv.extraArgs : srv.maskedEndpoint)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.45))
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Text(srv.displayName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            if let slot = vpnService.connectionSlotLabel(for: srv.id) {
+                                let isDef = vpnService.activeConnection(for: srv.id)?.isDefault == true
+                                Text(slot)
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill((isDef ? Color.green : Color.purple).opacity(0.25)))
+                                    .foregroundStyle(isDef ? Color.green : Color.purple)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Text(srv.proto == .systemVPN ? srv.extraArgs : srv.maskedEndpoint)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.45))
+                                .lineLimit(1)
+                            if srv.proto != .systemVPN, case .vpn(let pid) = vpnService.upstream(for: srv.id) {
+                                let parentName = vpnService.allServers.first(where: { $0.id == pid })?.displayName ?? "VPN"
+                                Text("via \(parentName)")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 0.5)
+                                    .background(Capsule().fill(Color.orange.opacity(0.18)))
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(1)
+                            }
+                        }
                     }
 
                     Spacer()
@@ -662,27 +742,65 @@ struct VPNConfigWindowView: View {
             }
             .buttonStyle(.plain)
 
-            // Quick Edit, Copy URI & Secondary VPN (#2) pills
+            // Quick Edit, Copy URI & Multi-VPN Connect / Chain menu
             if srv.proto != .systemVPN {
-                let isSecConnected = vpnService.isSecondaryServerConnected(srv)
-                let showV2Button = vpnService.liveStatus.connected && !isConnected
+                let liveConn = vpnService.activeConnection(for: srv.id)
+                let isNonDefaultConnected = (liveConn != nil && liveConn?.isDefault == false)
+                let showAddChainMenu = vpnService.liveStatus.connected && liveConn == nil
+                let liveParents = vpnService.availableLiveParents(for: srv.id)
 
                 HStack(spacing: 5) {
-                    if showV2Button {
+                    if let liveConn, isNonDefaultConnected {
                         Button {
-                            vpnService.toggleSecondaryServer(srv)
+                            vpnService.disconnectConnection(serverID: srv.id)
                         } label: {
-                            Text(isSecConnected ? "V2 ON" : "V2")
+                            Text("\(liveConn.slotLabel) ON")
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 4)
-                                .background(Capsule().fill(isSecConnected ? Color.purple.opacity(0.35) : Color.purple.opacity(0.16)))
+                                .background(Capsule().fill(Color.purple.opacity(0.35)))
                                 .foregroundStyle(.purple)
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .disabled(vpnService.isBusy)
-                        .help(isSecConnected ? "Disconnect as Secondary VPN #2" : "Connect simultaneously as Secondary VPN #2")
+                        .help("Disconnect \(liveConn.slotLabel) \(srv.displayName)")
+                    } else if showAddChainMenu {
+                        Menu {
+                            Button {
+                                vpnService.connectAdditionalServer(srv, upstream: .systemNetwork)
+                            } label: {
+                                Label("Connect via System Network", systemImage: "wifi")
+                            }
+                            if !liveParents.isEmpty {
+                                Divider()
+                                Text("Chain through active VPN")
+                                ForEach(liveParents) { parent in
+                                    Button {
+                                        vpnService.connectAdditionalServer(srv, upstream: .vpn(serverID: parent.serverID))
+                                    } label: {
+                                        Label("Via \(parent.slotLabel) · \(parent.serverName)", systemImage: "arrow.triangle.branch")
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text("Via")
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.purple.opacity(0.20)))
+                            .foregroundStyle(.purple)
+                            .contentShape(Capsule())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .disabled(vpnService.isBusy)
+                        .help("Connect simultaneously via System Network or chained through another connected VPN")
                     }
 
                     Button {
@@ -748,7 +866,13 @@ struct VPNConfigWindowView: View {
     }
 
     private var currentScopeRules: [VPNRule] {
-        selectedRuleScope == .primary ? vpnService.activeRules : vpnService.store.secondaryRules
+        if selectedRuleScope == .primary {
+            return vpnService.activeRules
+        }
+        if let sid = selectedRuleServerID, !sid.isEmpty {
+            return vpnService.rulesTargeting(serverID: sid)
+        }
+        return vpnService.store.secondaryRules
     }
 
     private var ruleCategories: [(name: String, count: Int)] {
@@ -840,13 +964,51 @@ struct VPNConfigWindowView: View {
         let needsApply: Bool = vpnService.hasPendingRuleChanges && vpnService.liveStatus.connected
 
         return VStack(alignment: .leading, spacing: 10) {
-            // 1. Top Scope Bar: [VPN 1 Rules] [VPN 2 URLs] + Live Apply + Overflow Menu
+            // 1. Top Scope Bar: [VPN 1 Rules] [All Custom / V2 / V3 ...] + Live Apply + Overflow Menu
             HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    ruleScopeButton(.primary, count: vpnService.activeRules.count)
-                    ruleScopeButton(.secondary, count: secondaryCount)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ruleScopeButton(.primary, count: vpnService.activeRules.count)
+                        ruleScopeButton(.secondary, count: secondaryCount)
+                        let customIDs = vpnService.distinctCustomTargetServerIDs()
+                        ForEach(customIDs, id: \.self) { sid in
+                            let count = vpnService.rulesTargeting(serverID: sid).count
+                            let slot = vpnService.connectionSlotLabel(for: sid) ?? "VPN"
+                            let name = vpnService.allServers.first(where: { $0.id == sid })?.displayName ?? "VPN"
+                            let shortName = name.count > 10 ? String(name.prefix(10)) + "…" : name
+                            let active = vpnService.activeConnection(for: sid) != nil
+                            let selected = (selectedRuleScope == .secondary && selectedRuleServerID == sid)
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    selectedRuleScope = .secondary
+                                    selectedRuleServerID = sid
+                                    selectedRuleCategory = "All"
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(active ? Color.green : Color.orange.opacity(0.7))
+                                        .frame(width: 5, height: 5)
+                                    Text("\(slot) · \(shortName)")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("\(count)")
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.white.opacity(selected ? 0.20 : 0.08)))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(selected ? Color.purple.opacity(0.28) : Color.clear))
+                                .overlay(Capsule().stroke(selected ? Color.purple.opacity(0.55) : Color.clear, lineWidth: 1))
+                                .foregroundStyle(selected ? Color.purple : Color.white.opacity(0.68))
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(3)
                 }
-                .padding(3)
                 .background(Capsule().fill(Color.white.opacity(0.05)))
                 .overlay(Capsule().stroke(Color.white.opacity(0.07), lineWidth: 1))
 
@@ -1416,18 +1578,39 @@ struct VPNConfigWindowView: View {
     private func makeRuleRow(_ rule: VPNRule, isSecondaryScope: Bool, showCategoryPill: Bool) -> some View {
         let resolvedIPs: [String] = vpnService.resolvedIPsByRuleID[rule.id] ?? []
         let overriddenBypass: String? = isSecondaryScope ? overriddenBypassTarget(for: rule) : nil
+        let targetBadge: String? = {
+            if let sid = rule.targetServerID, !sid.isEmpty {
+                if let slot = vpnService.connectionSlotLabel(for: sid) {
+                    let name = vpnService.allServers.first(where: { $0.id == sid })?.displayName ?? ""
+                    return name.isEmpty ? slot : "\(slot)"
+                }
+                let name = vpnService.allServers.first(where: { $0.id == sid })?.displayName ?? "VPN"
+                return "\(name.prefix(8)) (off)"
+            }
+            if isSecondaryScope { return "V2" }
+            return nil
+        }()
+        let routeServers = vpnService.store.servers.filter { $0.proto != .systemVPN }
+        let liveSlotMap: [String: String] = Dictionary(uniqueKeysWithValues: vpnService.activeConnections.map { ($0.serverID, $0.slotLabel) })
+
         return RuleRowView(
             rule: rule,
             isSecondaryScope: isSecondaryScope,
             showCategoryPill: showCategoryPill,
             resolvedIPs: resolvedIPs,
             overriddenBypass: overriddenBypass,
+            targetBadge: targetBadge,
+            availableServers: routeServers,
+            liveSlotMap: liveSlotMap,
             onMove: {
                 if isSecondaryScope {
                     vpnService.moveRuleToPrimary(rule)
                 } else {
                     vpnService.moveRuleToSecondary(rule)
                 }
+            },
+            onAssignDestination: { target, serverID in
+                vpnService.updateRuleDestination(rule, isCustomList: isSecondaryScope, destination: target, serverID: serverID)
             },
             onEditTag: {
                 editingTagRule = rule
@@ -1456,7 +1639,7 @@ struct VPNConfigWindowView: View {
     }
 
     private func ruleScopeButton(_ scope: RuleScopeTab, count: Int) -> some View {
-        let selected: Bool = selectedRuleScope == scope
+        let selected: Bool = selectedRuleScope == scope && (scope == .primary || selectedRuleServerID == nil)
         let accent: Color = scope.accentColor
         let bg: Color = selected ? accent.opacity(0.22) : Color.clear
         let stroke: Color = selected ? accent.opacity(0.45) : Color.clear
@@ -1467,6 +1650,7 @@ struct VPNConfigWindowView: View {
         return Button {
             withAnimation(.easeInOut(duration: 0.14)) {
                 selectedRuleScope = scope
+                selectedRuleServerID = nil
                 selectedRuleCategory = "All"
                 selectedRuleKindFilter = .all
                 duplicateRuleAlert = nil
@@ -1659,12 +1843,22 @@ struct VPNConfigWindowView: View {
     private func submitNewRule() {
         let result: RuleAddResult
         if selectedRuleScope == .secondary {
-            result = vpnService.addSecondaryRuleResult(
-                target: newRuleTarget,
-                type: newRuleTypeOverride,
-                label: newRuleLabel,
-                tag: newRuleTag
-            )
+            if let sid = selectedRuleServerID, !sid.isEmpty {
+                result = vpnService.addRuleForServer(
+                    target: newRuleTarget,
+                    type: newRuleTypeOverride,
+                    serverID: sid,
+                    label: newRuleLabel,
+                    tag: newRuleTag
+                )
+            } else {
+                result = vpnService.addSecondaryRuleResult(
+                    target: newRuleTarget,
+                    type: newRuleTypeOverride,
+                    label: newRuleLabel,
+                    tag: newRuleTag
+                )
+            }
         } else {
             result = vpnService.addRuleResult(
                 target: newRuleTarget,
@@ -2512,11 +2706,14 @@ struct VPNConfigWindowView: View {
 private struct ServerEditorView: View {
     @State var server: VPNServerConfig
     let isNew: Bool
+    let initialUpstream: VPNUpstream
+    let availableParents: [VPNServerConfig]
     let onCancel: () -> Void
-    let onSave: (VPNServerConfig) -> Void
+    let onSave: (VPNServerConfig, VPNUpstream) -> Void
     let onDelete: (VPNServerConfig) -> Void
 
     @State private var portText: String = ""
+    @State private var chosenParentID: String = "" // "" = Original System Network
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2546,7 +2743,8 @@ private struct ServerEditorView: View {
                 Button {
                     server.port = Int(portText) ?? server.proto.defaultPort
                     server.rawURI = nil
-                    onSave(server)
+                    let upstream: VPNUpstream = chosenParentID.isEmpty ? .systemNetwork : .vpn(serverID: chosenParentID)
+                    onSave(server, upstream)
                 } label: {
                     Text("Save")
                         .font(.system(size: 12, weight: .bold))
@@ -2664,6 +2862,31 @@ private struct ServerEditorView: View {
                                 .foregroundStyle(.white.opacity(0.45))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
+
+                        if !availableParents.isEmpty && server.proto != .systemVPN {
+                            Divider().overlay(Color.white.opacity(0.08))
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text("Network Path (Upstream)")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                    Spacer()
+                                    Picker("", selection: $chosenParentID) {
+                                        Text("Original System Network (Direct)").tag("")
+                                        ForEach(availableParents) { p in
+                                            Text("Via \(p.displayName) (\(p.proto.shortLabel))").tag(p.id)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(maxWidth: 260)
+                                }
+                                Text(chosenParentID.isEmpty
+                                     ? "Connects straight over your physical LAN / Wi-Fi, bypassing other VPNs."
+                                     : "Chains this VPN's handshake and tunnel through the selected VPN.")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                        }
                     }
                     .padding(14)
                     .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
@@ -2687,6 +2910,7 @@ private struct ServerEditorView: View {
         }
         .onAppear {
             portText = "\(server.port)"
+            chosenParentID = initialUpstream.parentServerID ?? ""
         }
     }
 
@@ -2814,13 +3038,105 @@ private struct RuleCategoryHeaderView: View {
     }
 }
 
+private struct ActiveConnectionCardRow: View {
+    let conn: VPNLiveConnection
+    let upstreamLabel: String
+    let canSetDefault: Bool
+    let isBusy: Bool
+    let onSetDefault: () -> Void
+    let onDisconnect: () -> Void
+
+    var body: some View {
+        let isSystem = conn.upstream.isSystemNetwork
+        let slotColor: Color = conn.isDefault ? .green : .purple
+        let pathColor: Color = isSystem ? .cyan : .orange
+        let ifaceDetail: String = conn.iface.isEmpty
+            ? ""
+            : (conn.tunnelIP.isEmpty ? conn.iface : "\(conn.iface) · \(conn.tunnelIP)")
+
+        return HStack(spacing: 8) {
+            Text(conn.slotLabel)
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(slotColor.opacity(0.24)))
+                .foregroundStyle(slotColor)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(conn.serverName)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if conn.isDefault {
+                        Text("DEFAULT")
+                            .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.green.opacity(0.22)))
+                            .foregroundStyle(.green)
+                    }
+                }
+                HStack(spacing: 5) {
+                    Text(isSystem ? "System Network" : "Via \(upstreamLabel)")
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 0.5)
+                        .background(Capsule().fill(pathColor.opacity(0.16)))
+                        .foregroundStyle(pathColor)
+                        .lineLimit(1)
+                    if !ifaceDetail.isEmpty {
+                        Text(ifaceDetail)
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if canSetDefault {
+                Button("Default", action: onSetDefault)
+                    .font(.system(size: 9, weight: .bold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(Color.white.opacity(0.09)))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                    .help("Send unmatched default traffic through \(conn.serverName)")
+            }
+
+            Button(action: onDisconnect) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.red.opacity(0.9))
+                    .frame(width: 21, height: 21)
+                    .background(Circle().fill(Color.red.opacity(0.16)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
+            .help("Disconnect \(conn.serverName)")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.black.opacity(0.32)))
+    }
+}
+
 private struct RuleRowView: View {
     let rule: VPNRule
     let isSecondaryScope: Bool
     let showCategoryPill: Bool
     let resolvedIPs: [String]
     let overriddenBypass: String?
+    let targetBadge: String?
+    let availableServers: [VPNServerConfig]
+    let liveSlotMap: [String: String]
     let onMove: () -> Void
+    let onAssignDestination: (VPNRuleTarget, String?) -> Void
     let onEditTag: () -> Void
     let onToggle: () -> Void
     let onDelete: () -> Void
@@ -2875,6 +3191,15 @@ private struct RuleRowView: View {
                         .foregroundStyle(targetColor)
                         .lineLimit(1)
 
+                    if let targetBadge, isSecondaryScope {
+                        Text(targetBadge)
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.purple.opacity(0.22)))
+                            .foregroundStyle(.purple)
+                    }
+
                     if let overriddenBypass {
                         Text("Overrides \(overriddenBypass)")
                             .font(.system(size: 8, weight: .bold))
@@ -2920,8 +3245,21 @@ private struct RuleRowView: View {
 
             // Hover-revealed secondary actions keep long lists calm and scannable
             HStack(spacing: 3) {
-                Button(action: onMove) {
-                    Text(moveLabel)
+                Menu {
+                    Button("Direct (System Network)") { onAssignDestination(.direct, nil) }
+                    Button("VPN 1 (Default)") { onAssignDestination(.primary, nil) }
+                    Button("VPN 2 (Legacy Slot)") { onAssignDestination(.secondary, nil) }
+                    if !availableServers.isEmpty {
+                        Divider()
+                        ForEach(availableServers) { srv in
+                            let slotPrefix = liveSlotMap[srv.id].map { "\($0) · " } ?? ""
+                            Button("\(slotPrefix)\(srv.displayName)") {
+                                onAssignDestination(.server, srv.id)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(targetBadge ?? moveLabel)
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 2.5)
@@ -2929,8 +3267,10 @@ private struct RuleRowView: View {
                         .foregroundStyle(moveColor)
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .help(isSecondaryScope ? "Move to VPN 1 Rules" : "Move to VPN 2 URLs")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Route this rule to Direct, Default VPN, or any specific VPN connection")
 
                 Button(action: onEditTag) {
                     Image(systemName: "tag")

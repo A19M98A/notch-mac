@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# overlay-vpn-core v7
+# overlay-vpn-core v8
 # Standalone root-owned VPN core helper for Overlay (zero ocpanel/Python dependency).
 # Installed to /usr/local/libexec/overlay-vpn-core.sh (root:wheel, 0755).
 set -euo pipefail
@@ -68,8 +68,10 @@ case "$CMD" in
         killall -HUP mDNSResponder 2>/dev/null || true
         ;;
     start-openconnect-secondary)
-        # Dual-VPN interface-only OpenConnect/FortiClient mode:
-        # Never overwrites macOS default route or system DNS; pins VPN #2 gateway to physical LAN gateway.
+        # Multi-VPN interface-only OpenConnect/FortiClient mode:
+        # Never overwrites macOS default route or system DNS.
+        # Optional arg 10: ROUTE_MODE = "lan" (default, pins gateway to physical LAN) | "parent" (routes through sing-box TUN parent VPN).
+        # Optional arg 11: VPNC_SCRIPT_FILE (per-connection script path so multiple OpenConnect sessions never collide).
         BIN="$1"
         PID_FILE="$2"
         SERVER="$3"
@@ -79,6 +81,8 @@ case "$CMD" in
         LOG_FILE="${7:-/tmp/overlay-openconnect.log}"
         GATEWAY_IP="${8:-}"
         APPLIED_FILE="${9:-}"
+        ROUTE_MODE="${10:-lan}"
+        VPNC_SEC="${11:-/tmp/overlay-vpnc-secondary.sh}"
         if [ -f "$PID_FILE" ]; then
             OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
             if [ -n "$OLD_PID" ]; then
@@ -87,22 +91,41 @@ case "$CMD" in
             rm -f "$PID_FILE"
             sleep 0.3
         fi
-        LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
-        if [ -n "$LAN_GW" ] && [ -n "$GATEWAY_IP" ]; then
-            route -n delete -host "$GATEWAY_IP" >/dev/null 2>&1 || true
-            if route -n add -host "$GATEWAY_IP" "$LAN_GW" >/dev/null 2>&1 && [ -n "$APPLIED_FILE" ]; then
-                echo "${GATEWAY_IP}/32" >> "$APPLIED_FILE"
+        if [ "$ROUTE_MODE" != "parent" ]; then
+            LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+            if [ -n "$LAN_GW" ] && [ -n "$GATEWAY_IP" ]; then
+                route -n delete -host "$GATEWAY_IP" >/dev/null 2>&1 || true
+                if route -n add -host "$GATEWAY_IP" "$LAN_GW" >/dev/null 2>&1 && [ -n "$APPLIED_FILE" ]; then
+                    echo "${GATEWAY_IP}/32" >> "$APPLIED_FILE"
+                fi
             fi
         fi
-        VPNC_SEC="/tmp/overlay-vpnc-secondary.sh"
-        cat > "$VPNC_SEC" <<'VPNC_EOF'
+        if [ "$ROUTE_MODE" = "parent" ]; then
+            cat > "$VPNC_SEC" <<'VPNC_PARENT_EOF'
 #!/bin/sh
 case "${reason:-}" in
   connect)
     MTU="${INTERNAL_IP4_MTU:-1350}"
     if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
       ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
-      # Interface-scoped default route so sockets bound via bind_interface reach VPN #2
+      # Interface-scoped default route so sockets bound via bind_interface reach this VPN.
+      # VPNGATEWAY is intentionally NOT pinned to LAN_GW so it flows through sing-box TUN -> parent VPN.
+      route -n delete -ifscope "$TUNDEV" default >/dev/null 2>&1 || true
+      route -n add -ifscope "$TUNDEV" default -interface "$TUNDEV" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0
+VPNC_PARENT_EOF
+        else
+            cat > "$VPNC_SEC" <<'VPNC_EOF'
+#!/bin/sh
+case "${reason:-}" in
+  connect)
+    MTU="${INTERNAL_IP4_MTU:-1350}"
+    if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
+      ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+      # Interface-scoped default route so sockets bound via bind_interface reach this VPN
       # without ever modifying the global macOS default route or DNS.
       route -n delete -ifscope "$TUNDEV" default >/dev/null 2>&1 || true
       route -n add -ifscope "$TUNDEV" default -interface "$TUNDEV" >/dev/null 2>&1 || true
@@ -116,6 +139,7 @@ case "${reason:-}" in
 esac
 exit 0
 VPNC_EOF
+        fi
         chown root:wheel "$VPNC_SEC"
         chmod 755 "$VPNC_SEC"
         ARGS=("--background" "--non-inter" "--pid-file=$PID_FILE" "--script=$VPNC_SEC")
@@ -201,6 +225,7 @@ VPNC_EOF
         SB_PID="${1:-}"
         OC_PID="${2:-}"
         APPLIED_FILE="${3:-}"
+        CONFIG_DIR="${4:-}"
         pkill -TERM -f "sing-box run" 2>/dev/null || true
         pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
         [ -n "$SB_PID" ] && rm -f "$SB_PID"
@@ -212,11 +237,23 @@ VPNC_EOF
             done < "$APPLIED_FILE"
             rm -f "$APPLIED_FILE"
         fi
+        if [ -n "$CONFIG_DIR" ] && [ -d "$CONFIG_DIR" ]; then
+            for af in "$CONFIG_DIR"/oc_applied_*.txt; do
+                [ -f "$af" ] || continue
+                while IFS= read -r old_cidr; do
+                    [ -z "$old_cidr" ] && continue
+                    route -n delete -net "$old_cidr" >/dev/null 2>&1 || true
+                done < "$af"
+                rm -f "$af"
+            done
+            rm -f "$CONFIG_DIR"/openconnect-*.pid
+        fi
         ;;
     reset-network)
         SB_PID="${1:-}"
         OC_PID="${2:-}"
         APPLIED_FILE="${3:-}"
+        CONFIG_DIR="${4:-}"
         # 1. Force-kill all VPN processes and remove PID files
         pkill -TERM -f "sing-box run" 2>/dev/null || true
         pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
@@ -231,6 +268,17 @@ VPNC_EOF
                 route -n delete -net "$old_cidr" >/dev/null 2>&1 || true
             done < "$APPLIED_FILE"
             rm -f "$APPLIED_FILE"
+        fi
+        if [ -n "$CONFIG_DIR" ] && [ -d "$CONFIG_DIR" ]; then
+            for af in "$CONFIG_DIR"/oc_applied_*.txt; do
+                [ -f "$af" ] || continue
+                while IFS= read -r old_cidr; do
+                    [ -z "$old_cidr" ] && continue
+                    route -n delete -net "$old_cidr" >/dev/null 2>&1 || true
+                done < "$af"
+                rm -f "$af"
+            done
+            rm -f "$CONFIG_DIR"/openconnect-*.pid
         fi
 
         # 2. Remove any leftover split/tunnel default routes

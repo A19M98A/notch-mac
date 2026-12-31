@@ -31,6 +31,7 @@ private struct ActiveVPNSession: Codable {
     var secondaryServerID: String? = nil
     var secondaryServerName: String? = nil
     var secondaryKind: String? = nil
+    var connections: [VPNLiveConnection]? = nil
 }
 
 enum RuleAddResult {
@@ -43,6 +44,7 @@ final class VPNService: ObservableObject {
     @Published var store = VPNStoreData()
     @Published var systemVPNs: [VPNServerConfig] = []
     @Published var liveStatus = VPNLiveStatus()
+    @Published var activeConnections: [VPNLiveConnection] = []
     @Published var pings: [String: Int] = [:] // server.id -> ms (-1 = timeout)
     @Published var isBusy: Bool = false
     @Published var isPinging: Bool = false
@@ -133,7 +135,7 @@ final class VPNService: ObservableObject {
               let content = try? String(contentsOfFile: helperPath, encoding: .utf8) else {
             return false
         }
-        return content.contains("# overlay-vpn-core v7")
+        return content.contains("# overlay-vpn-core v8")
     }
 
     func installPasswordlessHelper(completion: @escaping (Bool, String) -> Void) {
@@ -213,9 +215,24 @@ esac
 exit 0
 """#
 
+    private static let secondaryParentVPNCScript = #"""
+#!/bin/sh
+case "${reason:-}" in
+  connect)
+    MTU="${INTERNAL_IP4_MTU:-1350}"
+    if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
+      ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+      route -n delete -ifscope "$TUNDEV" default >/dev/null 2>&1 || true
+      route -n add -ifscope "$TUNDEV" default -interface "$TUNDEV" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0
+"""#
+
     private static let embeddedVPNCoreScript = #"""
 #!/usr/bin/env bash
-# overlay-vpn-core v7
+# overlay-vpn-core v8
 set -euo pipefail
 CMD="${1:-}"
 shift || true
@@ -262,22 +279,39 @@ case "$CMD" in
         killall -HUP mDNSResponder 2>/dev/null || true
         ;;
     start-openconnect-secondary)
-        BIN="$1"; PID_FILE="$2"; SERVER="$3"; USER_NAME="${4:-}"; PASSWORD="${5:-}"; EXTRA_ARGS="${6:-}"; LOG_FILE="${7:-/tmp/overlay-openconnect.log}"; GATEWAY_IP="${8:-}"; APPLIED_FILE="${9:-}"
+        BIN="$1"; PID_FILE="$2"; SERVER="$3"; USER_NAME="${4:-}"; PASSWORD="${5:-}"; EXTRA_ARGS="${6:-}"; LOG_FILE="${7:-/tmp/overlay-openconnect.log}"; GATEWAY_IP="${8:-}"; APPLIED_FILE="${9:-}"; ROUTE_MODE="${10:-lan}"; VPNC_SEC="${11:-/tmp/overlay-vpnc-secondary.sh}"
         if [ -f "$PID_FILE" ]; then
             OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
             [ -n "$OLD_PID" ] && (kill -INT "$OLD_PID" 2>/dev/null || kill -TERM "$OLD_PID" 2>/dev/null || true)
             rm -f "$PID_FILE"
             sleep 0.3
         fi
-        LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
-        if [ -n "$LAN_GW" ] && [ -n "$GATEWAY_IP" ]; then
-            route -n delete -host "$GATEWAY_IP" >/dev/null 2>&1 || true
-            if route -n add -host "$GATEWAY_IP" "$LAN_GW" >/dev/null 2>&1 && [ -n "$APPLIED_FILE" ]; then
-                echo "${GATEWAY_IP}/32" >> "$APPLIED_FILE"
+        if [ "$ROUTE_MODE" != "parent" ]; then
+            LAN_GW="$(netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }')"
+            if [ -n "$LAN_GW" ] && [ -n "$GATEWAY_IP" ]; then
+                route -n delete -host "$GATEWAY_IP" >/dev/null 2>&1 || true
+                if route -n add -host "$GATEWAY_IP" "$LAN_GW" >/dev/null 2>&1 && [ -n "$APPLIED_FILE" ]; then
+                    echo "${GATEWAY_IP}/32" >> "$APPLIED_FILE"
+                fi
             fi
         fi
-        VPNC_SEC="/tmp/overlay-vpnc-secondary.sh"
-        cat > "$VPNC_SEC" <<'VPNC_EOF'
+        if [ "$ROUTE_MODE" = "parent" ]; then
+            cat > "$VPNC_SEC" <<'VPNC_PARENT_EOF'
+#!/bin/sh
+case "${reason:-}" in
+  connect)
+    MTU="${INTERNAL_IP4_MTU:-1350}"
+    if [ -n "${INTERNAL_IP4_ADDRESS:-}" ] && [ -n "${TUNDEV:-}" ]; then
+      ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" "$INTERNAL_IP4_ADDRESS" netmask 255.255.255.255 mtu "$MTU" up
+      route -n delete -ifscope "$TUNDEV" default >/dev/null 2>&1 || true
+      route -n add -ifscope "$TUNDEV" default -interface "$TUNDEV" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0
+VPNC_PARENT_EOF
+        else
+            cat > "$VPNC_SEC" <<'VPNC_EOF'
 #!/bin/sh
 case "${reason:-}" in
   connect)
@@ -296,6 +330,7 @@ case "${reason:-}" in
 esac
 exit 0
 VPNC_EOF
+        fi
         chown root:wheel "$VPNC_SEC"
         chmod 755 "$VPNC_SEC"
         ARGS=("--background" "--non-inter" "--pid-file=$PID_FILE" "--script=$VPNC_SEC")
@@ -353,7 +388,7 @@ VPNC_EOF
         fi
         ;;
     stop-all)
-        SB_PID="${1:-}"; OC_PID="${2:-}"; APPLIED_FILE="${3:-}"
+        SB_PID="${1:-}"; OC_PID="${2:-}"; APPLIED_FILE="${3:-}"; CONFIG_DIR="${4:-}"
         pkill -TERM -f "sing-box run" 2>/dev/null || true
         pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
         [ -n "$SB_PID" ] && rm -f "$SB_PID"
@@ -362,9 +397,17 @@ VPNC_EOF
             while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$APPLIED_FILE"
             rm -f "$APPLIED_FILE"
         fi
+        if [ -n "$CONFIG_DIR" ] && [ -d "$CONFIG_DIR" ]; then
+            for af in "$CONFIG_DIR"/oc_applied_*.txt; do
+                [ -f "$af" ] || continue
+                while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$af"
+                rm -f "$af"
+            done
+            rm -f "$CONFIG_DIR"/openconnect-*.pid
+        fi
         ;;
     reset-network)
-        SB_PID="${1:-}"; OC_PID="${2:-}"; APPLIED_FILE="${3:-}"
+        SB_PID="${1:-}"; OC_PID="${2:-}"; APPLIED_FILE="${3:-}"; CONFIG_DIR="${4:-}"
         pkill -TERM -f "sing-box run" 2>/dev/null || true
         pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true
         sleep 0.3
@@ -375,6 +418,14 @@ VPNC_EOF
         if [ -n "$APPLIED_FILE" ] && [ -f "$APPLIED_FILE" ]; then
             while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$APPLIED_FILE"
             rm -f "$APPLIED_FILE"
+        fi
+        if [ -n "$CONFIG_DIR" ] && [ -d "$CONFIG_DIR" ]; then
+            for af in "$CONFIG_DIR"/oc_applied_*.txt; do
+                [ -f "$af" ] || continue
+                while IFS= read -r old_cidr; do [ -n "$old_cidr" ] && route -n delete -net "$old_cidr" >/dev/null 2>&1 || true; done < "$af"
+                rm -f "$af"
+            done
+            rm -f "$CONFIG_DIR"/openconnect-*.pid
         fi
         route -n delete 0.0.0.0/1 2>/dev/null || true
         route -n delete 128.0.0.0/1 2>/dev/null || true
@@ -482,17 +533,44 @@ esac
         server: VPNServerConfig,
         providerKind: String,
         secondary: VPNServerConfig? = nil,
-        secondaryKind: String? = nil
+        secondaryKind: String? = nil,
+        connections: [VPNLiveConnection]? = nil
     ) {
         ensureConfigDir()
+        let activeConns = connections ?? activeConnections
+        let defaultConn = activeConns.first(where: \.isDefault) ?? activeConns.first
+        let firstNonDefault = activeConns.first(where: { $0.serverID != defaultConn?.serverID })
         let session = ActiveVPNSession(
-            serverID: server.id,
-            serverName: server.displayName,
+            serverID: defaultConn?.serverID ?? server.id,
+            serverName: defaultConn?.serverName ?? server.displayName,
             providerKind: providerKind,
             startedAt: Date(),
-            secondaryServerID: secondary?.id,
-            secondaryServerName: secondary?.displayName,
-            secondaryKind: secondaryKind
+            secondaryServerID: firstNonDefault?.serverID ?? secondary?.id,
+            secondaryServerName: firstNonDefault?.serverName ?? secondary?.displayName,
+            secondaryKind: firstNonDefault?.kind ?? secondaryKind,
+            connections: activeConns.isEmpty ? nil : activeConns
+        )
+        if let data = try? JSONEncoder().encode(session) {
+            try? data.write(to: activeSessionURL, options: .atomic)
+        }
+    }
+
+    private func saveActiveSession(connections: [VPNLiveConnection], providerKind: String) {
+        ensureConfigDir()
+        guard let defaultConn = connections.first(where: \.isDefault) ?? connections.first else {
+            clearActiveSession()
+            return
+        }
+        let firstNonDefault = connections.first(where: { $0.serverID != defaultConn.serverID })
+        let session = ActiveVPNSession(
+            serverID: defaultConn.serverID,
+            serverName: defaultConn.serverName,
+            providerKind: providerKind,
+            startedAt: Date(),
+            secondaryServerID: firstNonDefault?.serverID,
+            secondaryServerName: firstNonDefault?.serverName,
+            secondaryKind: firstNonDefault?.kind,
+            connections: connections
         )
         if let data = try? JSONEncoder().encode(session) {
             try? data.write(to: activeSessionURL, options: .atomic)
@@ -539,40 +617,117 @@ esac
             let savedSession = self.loadActiveSession()
 
             var status = VPNLiveStatus()
+            var restoredConns: [VPNLiveConnection] = []
+
             if let pid = sbPID {
                 status.connected = true
                 status.providerKind = "sing-box"
                 status.activePID = pid
-                let resolvedID = (savedSession?.providerKind == "sing-box" ? savedSession?.serverID : nil) ?? self.store.selectedServerID
-                status.activeServerID = resolvedID
-                let matchedName = self.store.servers.first(where: { $0.id == resolvedID })?.displayName
-                status.providerLabel = matchedName ?? savedSession?.serverName ?? "sing-box"
                 status.iface = tunnelIface
                 status.primaryTunnelIP = Self.ipv4Address(forInterface: tunnelIface)
 
-                // Restore Secondary VPN (#2) status across restarts
-                if let secID = savedSession?.secondaryServerID,
-                   let secKind = savedSession?.secondaryKind,
-                   secKind != "none" {
-                    let secServer = self.store.servers.first(where: { $0.id == secID })
-                    if secKind == "openconnect" {
-                        if ocPID != nil {
-                            let secIface = Self.detectNonSingBoxTunnelInterface()
-                            status.secondaryConnected = true
-                            status.secondaryServerID = secID
-                            status.secondaryLabel = secServer?.displayName ?? savedSession?.secondaryServerName ?? "VPN 2"
-                            status.secondaryKind = "openconnect"
-                            status.secondaryIface = secIface
-                            status.secondaryTunnelIP = Self.ipv4Address(forInterface: secIface)
+                // Restore full multi-VPN connection list when present
+                if let savedList = savedSession?.connections, !savedList.isEmpty {
+                    for var conn in savedList {
+                        if conn.kind == "openconnect" {
+                            let pidF = conn.pidFile ?? self.openConnectPIDFile
+                            let alivePID = self.findRunningPID(pidFile: pidF, processMatch: "openconnect", allowSubprocessFallback: false)
+                            if let alivePID {
+                                conn.pid = alivePID
+                                if !conn.iface.isEmpty {
+                                    conn.tunnelIP = Self.ipv4Address(forInterface: conn.iface)
+                                }
+                                restoredConns.append(conn)
+                            }
+                        } else {
+                            conn.iface = tunnelIface
+                            conn.tunnelIP = status.primaryTunnelIP
+                            conn.pid = pid
+                            restoredConns.append(conn)
                         }
-                    } else if secKind == "sing-box-mux" {
-                        status.secondaryConnected = true
-                        status.secondaryServerID = secID
-                        status.secondaryLabel = secServer?.displayName ?? savedSession?.secondaryServerName ?? "VPN 2"
-                        status.secondaryKind = "sing-box-mux"
-                        status.secondaryIface = tunnelIface
-                        status.secondaryTunnelIP = Self.ipv4Address(forInterface: tunnelIface)
                     }
+                } else {
+                    // Legacy session format (single/dual)
+                    let resolvedID = (savedSession?.providerKind == "sing-box" ? savedSession?.serverID : nil) ?? self.store.selectedServerID
+                    let matchedSrv = self.store.servers.first(where: { $0.id == resolvedID })
+                    if let rid = resolvedID {
+                        restoredConns.append(VPNLiveConnection(
+                            serverID: rid,
+                            serverName: matchedSrv?.displayName ?? savedSession?.serverName ?? "sing-box",
+                            proto: matchedSrv?.proto ?? .vless,
+                            slotIndex: 1,
+                            outboundTag: "vpn_1",
+                            dnsTag: "remote_1",
+                            upstream: .systemNetwork,
+                            kind: "sing-box-mux",
+                            iface: tunnelIface,
+                            tunnelIP: status.primaryTunnelIP,
+                            pid: pid,
+                            isDefault: true
+                        ))
+                    }
+                    if let secID = savedSession?.secondaryServerID,
+                       let secKind = savedSession?.secondaryKind,
+                       secKind != "none" {
+                        let secServer = self.store.servers.first(where: { $0.id == secID })
+                        if secKind == "openconnect", ocPID != nil {
+                            let secIface = Self.detectNonSingBoxTunnelInterface()
+                            restoredConns.append(VPNLiveConnection(
+                                serverID: secID,
+                                serverName: secServer?.displayName ?? savedSession?.secondaryServerName ?? "VPN 2",
+                                proto: secServer?.proto ?? .openconnect,
+                                slotIndex: 2,
+                                outboundTag: "vpn_2",
+                                dnsTag: "remote_2",
+                                upstream: self.store.serverUpstreams[secID] ?? .systemNetwork,
+                                kind: "openconnect",
+                                iface: secIface,
+                                tunnelIP: Self.ipv4Address(forInterface: secIface),
+                                pid: ocPID,
+                                pidFile: self.openConnectPIDFile,
+                                appliedRoutesFile: self.ocAppliedRoutesFile,
+                                logFile: "\(self.configDir)/openconnect.log",
+                                isDefault: false
+                            ))
+                        } else if secKind == "sing-box-mux" {
+                            restoredConns.append(VPNLiveConnection(
+                                serverID: secID,
+                                serverName: secServer?.displayName ?? savedSession?.secondaryServerName ?? "VPN 2",
+                                proto: secServer?.proto ?? .vless,
+                                slotIndex: 2,
+                                outboundTag: "vpn_2",
+                                dnsTag: "remote_2",
+                                upstream: self.store.serverUpstreams[secID] ?? .systemNetwork,
+                                kind: "sing-box-mux",
+                                iface: tunnelIface,
+                                tunnelIP: status.primaryTunnelIP,
+                                pid: pid,
+                                isDefault: false
+                            ))
+                        }
+                    }
+                }
+
+                // Ensure slot order & default flag are consistent
+                if !restoredConns.isEmpty && !restoredConns.contains(where: \.isDefault) {
+                    restoredConns[0].isDefault = true
+                }
+                let defaultConn = restoredConns.first(where: \.isDefault) ?? restoredConns.first
+                if let dc = defaultConn {
+                    status.activeServerID = dc.serverID
+                    status.providerLabel = dc.serverName
+                } else {
+                    let resolvedID = (savedSession?.providerKind == "sing-box" ? savedSession?.serverID : nil) ?? self.store.selectedServerID
+                    status.activeServerID = resolvedID
+                    status.providerLabel = self.store.servers.first(where: { $0.id == resolvedID })?.displayName ?? savedSession?.serverName ?? "sing-box"
+                }
+                if let sec = restoredConns.first(where: { $0.serverID != defaultConn?.serverID }) {
+                    status.secondaryConnected = true
+                    status.secondaryServerID = sec.serverID
+                    status.secondaryLabel = sec.serverName
+                    status.secondaryKind = sec.kind
+                    status.secondaryIface = sec.iface
+                    status.secondaryTunnelIP = sec.tunnelIP
                 }
             } else if let pid = ocPID {
                 status.connected = true
@@ -580,10 +735,30 @@ esac
                 status.activePID = pid
                 let resolvedID = (savedSession?.providerKind == "openconnect" ? savedSession?.serverID : nil) ?? self.store.selectedServerID
                 status.activeServerID = resolvedID
-                let matchedName = self.store.servers.first(where: { $0.id == resolvedID })?.displayName
-                status.providerLabel = matchedName ?? savedSession?.serverName ?? "OpenConnect"
+                let matchedSrv = self.store.servers.first(where: { $0.id == resolvedID })
+                let matchedName = matchedSrv?.displayName ?? savedSession?.serverName ?? "OpenConnect"
+                status.providerLabel = matchedName
                 status.iface = tunnelIface
                 status.primaryTunnelIP = Self.ipv4Address(forInterface: tunnelIface)
+                if let rid = resolvedID {
+                    restoredConns = [VPNLiveConnection(
+                        serverID: rid,
+                        serverName: matchedName,
+                        proto: matchedSrv?.proto ?? .openconnect,
+                        slotIndex: 1,
+                        outboundTag: "vpn_1",
+                        dnsTag: "remote_1",
+                        upstream: .systemNetwork,
+                        kind: "openconnect",
+                        iface: tunnelIface,
+                        tunnelIP: status.primaryTunnelIP,
+                        pid: pid,
+                        pidFile: self.openConnectPIDFile,
+                        appliedRoutesFile: self.ocAppliedRoutesFile,
+                        logFile: "\(self.configDir)/openconnect.log",
+                        isDefault: true
+                    )]
+                }
             } else if let ne = connectedNE {
                 status.connected = true
                 status.providerKind = "systemVPN"
@@ -592,6 +767,19 @@ esac
                 status.providerLabel = ne.displayName
                 status.iface = tunnelIface
                 status.primaryTunnelIP = Self.ipv4Address(forInterface: tunnelIface)
+                restoredConns = [VPNLiveConnection(
+                    serverID: ne.id,
+                    serverName: ne.displayName,
+                    proto: .systemVPN,
+                    slotIndex: 1,
+                    outboundTag: "vpn_1",
+                    dnsTag: "remote_1",
+                    upstream: .systemNetwork,
+                    kind: "systemVPN",
+                    iface: tunnelIface,
+                    tunnelIP: status.primaryTunnelIP,
+                    isDefault: true
+                )]
             } else if savedSession != nil {
                 self.clearActiveSession()
             }
@@ -599,6 +787,9 @@ esac
             DispatchQueue.main.async {
                 if self.systemVPNs != neList {
                     self.systemVPNs = neList
+                }
+                if self.activeConnections != restoredConns {
+                    self.activeConnections = restoredConns
                 }
                 let ksRunning = (ksPID != nil) && !status.connected
                 if self.isKillSwitchActive != ksRunning {
@@ -653,20 +844,98 @@ esac
     }
 
     func isServerConnected(_ server: VPNServerConfig) -> Bool {
-        guard liveStatus.connected else { return false }
         if server.proto == .systemVPN {
             return server.extraArgs == "Connected"
         }
-        return liveStatus.activeServerID == server.id
+        if activeConnections.contains(where: { $0.serverID == server.id }) {
+            return true
+        }
+        return liveStatus.connected && liveStatus.activeServerID == server.id
     }
 
     func isSecondaryServerConnected(_ server: VPNServerConfig) -> Bool {
-        liveStatus.secondaryConnected && liveStatus.secondaryServerID == server.id
+        if let conn = activeConnections.first(where: { $0.serverID == server.id }) {
+            return !conn.isDefault
+        }
+        return liveStatus.secondaryConnected && liveStatus.secondaryServerID == server.id
+    }
+
+    func activeConnection(for serverID: String) -> VPNLiveConnection? {
+        activeConnections.first(where: { $0.serverID == serverID })
+    }
+
+    func connectionSlotLabel(for serverID: String) -> String? {
+        activeConnection(for: serverID)?.slotLabel
     }
 
     var secondaryServer: VPNServerConfig? {
         guard let id = liveStatus.secondaryServerID ?? store.secondaryServerID else { return nil }
         return allServers.first(where: { $0.id == id })
+    }
+
+    // MARK: - Per-Server Upstream Network (System Network vs VPN-over-VPN Chaining)
+
+    func upstream(for serverID: String) -> VPNUpstream {
+        store.serverUpstreams[serverID] ?? .systemNetwork
+    }
+
+    func setUpstream(_ upstream: VPNUpstream, for serverID: String) {
+        if case .systemNetwork = upstream {
+            store.serverUpstreams.removeValue(forKey: serverID)
+        } else {
+            if wouldCreateCycle(serverID: serverID, upstream: upstream) {
+                setFeedback("Cannot chain VPNs in a loop", isError: true)
+                return
+            }
+            store.serverUpstreams[serverID] = upstream
+        }
+        saveStore()
+        // If this server is already live inside multi-VPN sing-box, mark pending reload
+        if let idx = activeConnections.firstIndex(where: { $0.serverID == serverID }),
+           activeConnections[idx].kind == "sing-box-mux" {
+            activeConnections[idx].upstream = upstream
+            hasPendingRuleChanges = true
+        }
+    }
+
+    func wouldCreateCycle(serverID: String, upstream: VPNUpstream) -> Bool {
+        guard case .vpn(let startParent) = upstream else { return false }
+        if startParent == serverID { return true }
+        var visited: Set<String> = [serverID]
+        var cursor: String? = startParent
+        while let cur = cursor {
+            if !visited.insert(cur).inserted { return true }
+            if let live = activeConnection(for: cur) {
+                cursor = live.upstream.parentServerID
+            } else {
+                cursor = store.serverUpstreams[cur]?.parentServerID
+            }
+        }
+        return false
+    }
+
+    /// Returns all active VPN connections that `serverID` can safely chain through without loops.
+    func availableLiveParents(for serverID: String) -> [VPNLiveConnection] {
+        activeConnections.filter { conn in
+            conn.serverID != serverID
+                && conn.proto != .systemVPN
+                && !wouldCreateCycle(serverID: serverID, upstream: .vpn(serverID: conn.serverID))
+        }
+    }
+
+    func upstreamDisplayName(_ upstream: VPNUpstream) -> String {
+        switch upstream {
+        case .systemNetwork:
+            return "System Network"
+        case .vpn(let pid):
+            if let live = activeConnection(for: pid) {
+                return "\(live.slotLabel) · \(live.serverName)"
+            }
+            if let srv = allServers.first(where: { $0.id == pid }) {
+                return srv.displayName
+            }
+            return "VPN"
+        }
     }
 
     // MARK: - Auto-Connect on Launch & Launch at Login (v2v)
@@ -1188,6 +1457,136 @@ esac
         return .added(rule)
     }
 
+    @discardableResult
+    func addRuleForServer(
+        target: String,
+        type: VPNRuleType? = nil,
+        serverID: String,
+        label: String = "",
+        tag: String = ""
+    ) -> RuleAddResult {
+        let cleaned = Self.normalizeRuleTarget(target)
+        guard !cleaned.isEmpty else { return .invalid }
+
+        let key = cleaned.lowercased()
+        if let existing = store.secondaryRules.first(where: {
+            Self.normalizeRuleTarget($0.target).lowercased() == key && $0.targetServerID == serverID
+        }) {
+            setFeedback("Already routed to this VPN: \(existing.target)", isError: true)
+            return .duplicate(existing)
+        }
+
+        let resolvedType: VPNRuleType
+        if let type {
+            resolvedType = (type == .domain && Self.detectRuleType(for: cleaned) == .pattern) ? .pattern : type
+        } else {
+            resolvedType = Self.detectRuleType(for: cleaned)
+        }
+        let cleanTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rule = VPNRule(
+            target: cleaned,
+            type: resolvedType,
+            label: label,
+            tag: cleanTag,
+            routeTarget: .server,
+            targetServerID: serverID
+        )
+        store.secondaryRules.append(rule)
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        let name = allServers.first(where: { $0.id == serverID })?.displayName ?? "VPN"
+        setFeedback("Added \(cleaned) → \(name)")
+        return .added(rule)
+    }
+
+    /// Returns custom rules assigned to a specific VPN server ID (including legacy VPN 2 rules with `targetServerID == nil`).
+    func rulesTargeting(serverID: String) -> [VPNRule] {
+        let legacySecID = activeConnections.first(where: { !$0.isDefault })?.serverID ?? store.secondaryServerID
+        return store.secondaryRules.filter { rule in
+            if let tid = rule.targetServerID, !tid.isEmpty {
+                return tid == serverID
+            }
+            return legacySecID == serverID
+        }
+    }
+
+    /// Distinct non-default VPN server IDs that are either currently connected or have custom routing rules.
+    func distinctCustomTargetServerIDs() -> [String] {
+        var ids: [String] = []
+        var seen = Set<String>()
+        for conn in activeConnections where !conn.isDefault {
+            if seen.insert(conn.serverID).inserted {
+                ids.append(conn.serverID)
+            }
+        }
+        for rule in store.secondaryRules {
+            if let tid = rule.targetServerID, !tid.isEmpty, seen.insert(tid).inserted {
+                ids.append(tid)
+            }
+        }
+        return ids
+    }
+
+    /// Updates a rule's destination cleanly across Direct, Default/Primary VPN, or any specific VPN server ID.
+    func updateRuleDestination(_ rule: VPNRule, isCustomList: Bool, destination: VPNRuleTarget, serverID: String?) {
+        let normKey = Self.normalizeRuleTarget(rule.target).lowercased()
+        let targetIsCustom = (destination == .secondary || (destination == .server && serverID != nil))
+
+        if targetIsCustom {
+            if !isCustomList {
+                if store.mode == .vpnDefault {
+                    store.bypassRules.removeAll { $0.id == rule.id }
+                } else {
+                    store.vpnRules.removeAll { $0.id == rule.id }
+                }
+            }
+            if let idx = store.secondaryRules.firstIndex(where: { $0.id == rule.id }) {
+                store.secondaryRules[idx].routeTarget = destination
+                store.secondaryRules[idx].targetServerID = (destination == .server ? serverID : nil)
+            } else if !store.secondaryRules.contains(where: {
+                Self.normalizeRuleTarget($0.target).lowercased() == normKey && $0.targetServerID == serverID
+            }) {
+                var copy = rule
+                copy.routeTarget = destination
+                copy.targetServerID = (destination == .server ? serverID : nil)
+                store.secondaryRules.append(copy)
+            }
+        } else {
+            if isCustomList {
+                store.secondaryRules.removeAll { $0.id == rule.id }
+            }
+            let effectiveTarget: VPNRuleTarget = (destination == .auto || destination == .direct || destination == .primary) ? destination : .auto
+            if store.mode == .vpnDefault {
+                if let idx = store.bypassRules.firstIndex(where: { $0.id == rule.id }) {
+                    store.bypassRules[idx].routeTarget = effectiveTarget
+                    store.bypassRules[idx].targetServerID = nil
+                } else {
+                    var copy = rule
+                    copy.routeTarget = effectiveTarget
+                    copy.targetServerID = nil
+                    store.bypassRules.append(copy)
+                }
+            } else {
+                if let idx = store.vpnRules.firstIndex(where: { $0.id == rule.id }) {
+                    store.vpnRules[idx].routeTarget = effectiveTarget
+                    store.vpnRules[idx].targetServerID = nil
+                } else {
+                    var copy = rule
+                    copy.routeTarget = effectiveTarget
+                    copy.targetServerID = nil
+                    store.vpnRules.append(copy)
+                }
+            }
+        }
+        if liveStatus.connected { hasPendingRuleChanges = true }
+        saveStore()
+        if let sid = serverID, let srv = allServers.first(where: { $0.id == sid }) {
+            setFeedback("\(rule.target) → \(srv.displayName)")
+        } else {
+            setFeedback("\(rule.target) → \(destination.label)")
+        }
+    }
+
     func moveRuleToSecondary(_ rule: VPNRule) {
         let key = Self.normalizeRuleTarget(rule.target).lowercased()
         if store.mode == .vpnDefault {
@@ -1405,21 +1804,21 @@ esac
                 }
                 self.lastBypassRefreshAt = Date()
 
-                // If sing-box is currently connected, rebuild config & reload it preserving any Secondary VPN (#2)
+                // If sing-box is currently connected, rebuild config & reload preserving ALL active connections
                 if self.liveStatus.connected,
-                   self.liveStatus.providerKind == "sing-box",
-                   let activeID = self.liveStatus.activeServerID,
-                   let srv = self.allServers.first(where: { $0.id == activeID }) {
+                   self.liveStatus.providerKind == "sing-box" {
                     self.isRefreshingBypass = false
                     self.hasPendingRuleChanges = false
-                    if self.liveStatus.secondaryConnected,
-                       let secID = self.liveStatus.secondaryServerID,
-                       let secSrv = self.allServers.first(where: { $0.id == secID }) {
-                        self.reloadSingBoxDual(primary: srv, secondary: secSrv, secondaryBindIface: self.liveStatus.secondaryKind == "openconnect" ? self.liveStatus.secondaryIface : nil)
-                    } else {
+                    if !self.activeConnections.isEmpty {
+                        self.rebuildAndStartMultiSingBox(
+                            connections: self.activeConnections,
+                            successMessage: "Refreshed \(totalIPs) IPs (\(domainRules.count) domains) & reloaded \(self.activeConnections.count) VPN(s)"
+                        )
+                    } else if let activeID = self.liveStatus.activeServerID,
+                              let srv = self.allServers.first(where: { $0.id == activeID }) {
                         self.connectServer(srv)
+                        self.setFeedback("Refreshed \(totalIPs) IPs (\(domainRules.count) domains) & reloaded routing")
                     }
-                    self.setFeedback("Refreshed \(totalIPs) IPs (\(domainRules.count) domains) & reloaded routing")
                 } else if self.liveStatus.connected,
                           self.liveStatus.providerKind == "openconnect" {
                     self.applyOpenConnectSplitRoutes {
@@ -2044,7 +2443,22 @@ esac
                 return
             }
             ensureConfigDir()
-            saveActiveSession(server: server, providerKind: "openconnect")
+            let v1Conn = VPNLiveConnection(
+                serverID: server.id,
+                serverName: server.displayName,
+                proto: server.proto,
+                slotIndex: 1,
+                outboundTag: "vpn_1",
+                dnsTag: "remote_1",
+                upstream: .systemNetwork,
+                kind: "openconnect",
+                pidFile: openConnectPIDFile,
+                appliedRoutesFile: ocAppliedRoutesFile,
+                logFile: "\(configDir)/openconnect.log",
+                isDefault: true
+            )
+            activeConnections = [v1Conn]
+            saveActiveSession(connections: [v1Conn], providerKind: "openconnect")
             let isForti = server.proto == .forticlient
             let ocEndpoint: String = {
                 var addr = server.address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2115,7 +2529,19 @@ esac
                 return
             }
 
-            saveActiveSession(server: server, providerKind: "sing-box")
+            let v1Conn = VPNLiveConnection(
+                serverID: server.id,
+                serverName: server.displayName,
+                proto: server.proto,
+                slotIndex: 1,
+                outboundTag: "vpn_1",
+                dnsTag: "remote_1",
+                upstream: .systemNetwork,
+                kind: "sing-box-mux",
+                isDefault: true
+            )
+            activeConnections = [v1Conn]
+            saveActiveSession(connections: [v1Conn], providerKind: "sing-box")
             runPrivilegedCoreAction(
                 command: "start-singbox",
                 args: [sbBin, singBoxConfigURL.path, singBoxPIDFile, "\(configDir)/sing-box.log"],
@@ -2124,168 +2550,403 @@ esac
         }
     }
 
-    // MARK: - Dual Simultaneous VPN (Primary #1 + Secondary #2)
+    // MARK: - Multi-VPN Simultaneous & Chained Connections (N Connections + Upstream Selection)
+
+    private func safeFileSlug(for serverID: String) -> String {
+        let allowed = serverID.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        if !allowed.isEmpty {
+            return String(allowed.prefix(24))
+        }
+        return String(format: "%08x", abs(serverID.hashValue))
+    }
+
+    private func nextSlotIndex(in list: [VPNLiveConnection]) -> Int {
+        let used = Set(list.map(\.slotIndex))
+        var idx = 1
+        while used.contains(idx) { idx += 1 }
+        return idx
+    }
 
     func toggleSecondaryServer(_ server: VPNServerConfig) {
-        if isSecondaryServerConnected(server) {
-            disconnectSecondary()
+        if isServerConnected(server) {
+            disconnectConnection(serverID: server.id)
         } else {
-            connectSecondaryServer(server)
+            connectAdditionalServer(server, upstream: upstream(for: server.id))
         }
     }
 
     func connectSecondaryServer(_ secondary: VPNServerConfig) {
-        guard secondary.proto != .systemVPN else {
-            setFeedback("System VPNs cannot be used as Secondary VPN #2", isError: true)
+        connectAdditionalServer(secondary, upstream: upstream(for: secondary.id))
+    }
+
+    /// Connects an additional VPN alongside all currently active VPNs, using either
+    /// `.systemNetwork` (original LAN/ISP) or `.vpn(serverID:)` (chained through an active parent VPN).
+    func connectAdditionalServer(_ server: VPNServerConfig, upstream chosenUpstream: VPNUpstream) {
+        guard server.proto != .systemVPN else {
+            setFeedback("System VPNs cannot be combined with multi-VPN routing", isError: true)
             return
         }
-        guard liveStatus.connected,
-              let priID = liveStatus.activeServerID,
-              let primary = allServers.first(where: { $0.id == priID }) else {
-            // If no Primary is connected yet, just connect this one as Primary
-            connectServer(secondary)
+        // If nothing is connected yet, start this server normally as V1 (always over System Network if no parent exists)
+        if !liveStatus.connected || activeConnections.isEmpty {
+            connectServer(server)
             return
         }
-        guard secondary.id != primary.id else {
-            setFeedback("Choose a different server for VPN #2", isError: true)
-            return
-        }
-        guard primary.proto != .systemVPN else {
-            setFeedback("Dual VPN is supported for sing-box, OpenConnect & FortiClient servers", isError: true)
+        if activeConnections.contains(where: { $0.serverID == server.id }) {
+            // Already active — if upstream changed, update and reload
+            let curUpstream = activeConnection(for: server.id)?.upstream ?? .systemNetwork
+            if curUpstream != chosenUpstream {
+                setUpstream(chosenUpstream, for: server.id)
+                rebuildAndStartMultiSingBox(
+                    connections: activeConnections,
+                    successMessage: "Updated \(server.displayName) path → \(upstreamDisplayName(chosenUpstream))"
+                )
+            } else {
+                setFeedback("\(server.displayName) is already connected")
+            }
             return
         }
 
-        store.secondaryServerID = secondary.id
-        saveStore()
-
-        // Case 1: Both are sing-box protocols -> Single sing-box process with `proxy` + `proxy2`!
-        if primary.proto.isSingBoxProtocol && secondary.proto.isSingBoxProtocol {
-            reloadSingBoxDual(primary: primary, secondary: secondary, secondaryBindIface: nil)
-            return
-        }
-
-        // Case 2: Primary is sing-box, Secondary is OpenConnect / FortiClient ->
-        // start OC in interface-only mode (NO default route/DNS hijack!), pin its server IP to LAN gateway,
-        // poll for its utun interface, then reload sing-box binding `proxy2` to it.
-        if primary.proto.isSingBoxProtocol && secondary.proto.isOpenConnectProtocol {
-            guard let ocBin = openConnectBinaryPath else {
-                setFeedback("openconnect not installed (brew install openconnect)", isError: true)
+        // Validate chosen upstream (must be System Network or an active non-cyclic parent VPN)
+        var effectiveUpstream: VPNUpstream = chosenUpstream
+        if case .vpn(let pid) = chosenUpstream {
+            if !activeConnections.contains(where: { $0.serverID == pid }) {
+                effectiveUpstream = .systemNetwork
+            } else if wouldCreateCycle(serverID: server.id, upstream: chosenUpstream) {
+                setFeedback("Cannot chain VPNs in a loop", isError: true)
                 return
             }
+        }
+        if activeConnections.contains(where: { $0.proto == .systemVPN }) {
+            setFeedback("Multi-VPN requires sing-box, OpenConnect, or FortiClient servers", isError: true)
+            return
+        }
+
+        // Persist user's upstream choice for this server
+        if case .systemNetwork = effectiveUpstream {
+            store.serverUpstreams.removeValue(forKey: server.id)
+        } else {
+            store.serverUpstreams[server.id] = effectiveUpstream
+        }
+        if store.secondaryServerID == nil {
+            store.secondaryServerID = server.id
+        }
+        saveStore()
+
+        var updated = activeConnections
+        // Promote any standalone OpenConnect V1 to have its live interface recorded before starting sing-box
+        let usedIfaces = Set(updated.compactMap { $0.iface.isEmpty ? nil : $0.iface })
+        let slotIdx = nextSlotIndex(in: updated)
+        let outTag = "vpn_\(slotIdx)"
+        let dnsTag = "remote_\(slotIdx)"
+
+        if server.proto.isSingBoxProtocol {
+            let newConn = VPNLiveConnection(
+                serverID: server.id,
+                serverName: server.displayName,
+                proto: server.proto,
+                slotIndex: slotIdx,
+                outboundTag: outTag,
+                dnsTag: dnsTag,
+                upstream: effectiveUpstream,
+                kind: "sing-box-mux",
+                iface: liveStatus.iface,
+                tunnelIP: liveStatus.primaryTunnelIP,
+                isDefault: false
+            )
+            updated.append(newConn)
+            let pathNote = effectiveUpstream.isSystemNetwork ? "System Network" : "via \(upstreamDisplayName(effectiveUpstream))"
+            rebuildAndStartMultiSingBox(
+                connections: updated,
+                successMessage: "Connected \(newConn.slotLabel) \(server.displayName) (\(pathNote))"
+            )
+            return
+        }
+
+        // OpenConnect / FortiClient additional connection (interface-only mode!)
+        guard let ocBin = openConnectBinaryPath else {
+            setFeedback("openconnect not installed (brew install openconnect)", isError: true)
+            return
+        }
+        let slug = safeFileSlug(for: server.id)
+        let pidF = "\(configDir)/openconnect-\(slug).pid"
+        let logF = "\(configDir)/openconnect-\(slug).log"
+        let appliedF = "\(configDir)/oc_applied_\(slug).txt"
+        let vpncScript = "/tmp/overlay-vpnc-\(slug).sh"
+        let ocEndpoint = Self.openConnectEndpoint(for: server)
+        let ocArgs = Self.openConnectExtraArgs(for: server)
+        let gatewayIP = Self.resolveIPv4Host(from: server.address) ?? ""
+
+        let isParentChained: Bool = {
+            if case .vpn = effectiveUpstream { return true }
+            return false
+        }()
+        let routeMode = isParentChained ? "parent" : "lan"
+
+        func launchOpenConnect() {
             isBusy = true
-            setFeedback("Starting \(secondary.displayName) as VPN #2…")
-            let ocEndpoint = Self.openConnectEndpoint(for: secondary)
-            let ocArgs = Self.openConnectExtraArgs(for: secondary)
-            let ocLogPath = "\(configDir)/openconnect.log"
-            let gatewayIP = Self.resolveIPv4Host(from: secondary.address) ?? ""
+            let pathNote = isParentChained ? "via \(upstreamDisplayName(effectiveUpstream))" : "System Network"
+            setFeedback("Starting V\(slotIdx) \(server.displayName) (\(pathNote))…")
             runPrivilegedCoreAction(
                 command: "start-openconnect-secondary",
-                args: [ocBin, openConnectPIDFile, ocEndpoint, secondary.username, secondary.secret, ocArgs, ocLogPath, gatewayIP, ocAppliedRoutesFile],
-                successMessage: "Waiting for VPN #2 tunnel…",
+                args: [ocBin, pidF, ocEndpoint, server.username, server.secret, ocArgs, logF, gatewayIP, appliedF, routeMode, vpncScript],
+                successMessage: "Waiting for V\(slotIdx) tunnel…",
                 onlyCompleteOnSuccess: true
             ) { [weak self] in
                 guard let self else { return }
-                self.waitForSecondaryTunnel(
-                    attemptsRemaining: 24,
-                    primary: primary,
-                    secondary: secondary,
-                    ocLogPath: ocLogPath
+                let pendingConn = VPNLiveConnection(
+                    serverID: server.id,
+                    serverName: server.displayName,
+                    proto: server.proto,
+                    slotIndex: slotIdx,
+                    outboundTag: outTag,
+                    dnsTag: dnsTag,
+                    upstream: effectiveUpstream,
+                    kind: "openconnect",
+                    pidFile: pidF,
+                    appliedRoutesFile: appliedF,
+                    logFile: logF,
+                    isDefault: false
+                )
+                self.waitForConnectionTunnel(
+                    attemptsRemaining: 28,
+                    existingConnections: updated,
+                    pendingConnection: pendingConn,
+                    excludedInterfaces: usedIfaces,
+                    ocLogPath: logF
                 )
             }
+        }
+
+        // If chaining an OpenConnect/FortiClient VPN *through* a parent VPN, make sure sing-box is already
+        // running with a pre-route sending this OpenConnect server's gateway IP/domain through the parent!
+        if isParentChained, case .vpn(let parentID) = effectiveUpstream,
+           let parentConn = updated.first(where: { $0.serverID == parentID }) {
+            let preRoutePlaceholder = VPNLiveConnection(
+                serverID: server.id,
+                serverName: server.displayName,
+                proto: server.proto,
+                slotIndex: slotIdx,
+                outboundTag: outTag,
+                dnsTag: dnsTag,
+                upstream: effectiveUpstream,
+                kind: "openconnect",
+                iface: "lo0", // placeholder only for emitting gateway pre-route? NO — use explicit preRoutedGateways!
+                pidFile: pidF,
+                appliedRoutesFile: appliedF,
+                logFile: logF,
+                isDefault: false
+            )
+            _ = preRoutePlaceholder
+            rebuildAndStartMultiSingBox(
+                connections: updated,
+                extraGatewayRoute: (server: server, parentOutboundTag: parentConn.outboundTag, parentDNSTag: parentConn.dnsTag),
+                successMessage: "Routing \(server.displayName) gateway via \(parentConn.slotLabel)…",
+                onSuccess: {
+                    launchOpenConnect()
+                }
+            )
             return
         }
 
-        // Case 3: Primary is OpenConnect / FortiClient, Secondary is sing-box -> route via sing-box with proxy=OC utun, proxy2=secondary
-        if primary.proto.isOpenConnectProtocol && secondary.proto.isSingBoxProtocol {
-            let ocIface = Self.detectNonSingBoxTunnelInterface()
-            if ocIface.isEmpty {
-                setFeedback("Could not detect \(primary.displayName) tunnel interface", isError: true)
+        launchOpenConnect()
+    }
+
+    /// Sets which connected VPN carries unmatched default traffic (in VPN Default mode).
+    func setDefaultConnection(serverID: String) {
+        guard let idx = activeConnections.firstIndex(where: { $0.serverID == serverID }) else { return }
+        var updated = activeConnections
+        for i in updated.indices {
+            updated[i].isDefault = (i == idx)
+        }
+        store.defaultServerID = serverID
+        store.selectedServerID = serverID
+        saveStore()
+        let name = updated[idx].serverName
+        rebuildAndStartMultiSingBox(
+            connections: updated,
+            successMessage: "\(updated[idx].slotLabel) \(name) is now the default VPN"
+        )
+    }
+
+    /// Disconnects a specific active VPN (and any child VPNs chained through it).
+    func disconnectConnection(serverID: String) {
+        guard let target = activeConnections.first(where: { $0.serverID == serverID }) else {
+            if liveStatus.activeServerID == serverID {
+                disconnectActive()
+            }
+            return
+        }
+
+        // Collect target + all transitive children chained through it
+        var toRemove: Set<String> = [serverID]
+        var changed = true
+        while changed {
+            changed = false
+            for conn in activeConnections where !toRemove.contains(conn.serverID) {
+                if let pid = conn.upstream.parentServerID, toRemove.contains(pid) {
+                    toRemove.insert(conn.serverID)
+                    changed = true
+                }
+            }
+        }
+
+        let removedConns = activeConnections.filter { toRemove.contains($0.serverID) }
+        var remaining = activeConnections.filter { !toRemove.contains($0.serverID) }
+
+        if remaining.isEmpty {
+            disconnectAll()
+            return
+        }
+
+        // Ensure remaining list has a default connection
+        if !remaining.contains(where: \.isDefault) {
+            remaining[0].isDefault = true
+        }
+        if let secID = store.secondaryServerID, toRemove.contains(secID) {
+            store.secondaryServerID = remaining.first(where: { !$0.isDefault })?.serverID
+            saveStore()
+        }
+
+        isBusy = true
+        let ocToStop = removedConns.filter { $0.kind == "openconnect" }
+        setFeedback("Disconnecting \(target.serverName)…")
+
+        func finalizeRemaining() {
+            if remaining.count == 1, remaining[0].kind == "openconnect" {
+                let solo = remaining[0]
+                let sbPID = findRunningPID(pidFile: singBoxPIDFile, processMatch: "sing-box", allowSubprocessFallback: false)
+                if let sbPID {
+                    runPrivilegedCoreAction(
+                        command: "stop-pid",
+                        args: ["\(sbPID)", singBoxPIDFile, ""],
+                        successMessage: "Disconnected \(target.serverName) (\(solo.serverName) remains active)"
+                    ) { [weak self] in
+                        guard let self else { return }
+                        self.activeConnections = [solo]
+                        self.saveActiveSession(connections: [solo], providerKind: "openconnect")
+                    }
+                } else {
+                    activeConnections = [solo]
+                    saveActiveSession(connections: [solo], providerKind: "openconnect")
+                    isBusy = false
+                    refresh()
+                }
+            } else {
+                rebuildAndStartMultiSingBox(
+                    connections: remaining,
+                    successMessage: "Disconnected \(target.serverName) (\(remaining.count) VPN\(remaining.count == 1 ? "" : "s") active)"
+                )
+            }
+        }
+
+        if ocToStop.isEmpty {
+            finalizeRemaining()
+            return
+        }
+
+        // Stop any OpenConnect PIDs being disconnected sequentially
+        func stopNext(_ list: [VPNLiveConnection]) {
+            guard let first = list.first else {
+                finalizeRemaining()
                 return
             }
-            reloadSingBoxDual(primary: primary, secondary: secondary, primaryBindIface: ocIface, secondaryBindIface: nil)
-            return
+            let pidF = first.pidFile ?? openConnectPIDFile
+            let appliedF = first.appliedRoutesFile ?? ocAppliedRoutesFile
+            let pid = first.pid ?? findRunningPID(pidFile: pidF, processMatch: "openconnect", allowSubprocessFallback: false) ?? 0
+            runPrivilegedCoreAction(
+                command: "stop-pid",
+                args: ["\(pid)", pidF, appliedF],
+                successMessage: "Stopped \(first.serverName)"
+            ) {
+                stopNext(Array(list.dropFirst()))
+            }
         }
-
-        setFeedback("Dual VPN requires at least one sing-box server (VLESS/VMess/Trojan/SS/SSH/HY2/SOCKS/HTTP)", isError: true)
+        stopNext(ocToStop)
     }
 
     func disconnectSecondary() {
-        guard liveStatus.secondaryConnected else { return }
-        let secKind = liveStatus.secondaryKind
-        let primaryID = liveStatus.activeServerID
-        let primary = primaryID.flatMap { id in allServers.first(where: { $0.id == id }) }
-
-        store.secondaryServerID = nil
-        saveStore()
-        isBusy = true
-        setFeedback("Disconnecting VPN #2…")
-
-        if secKind == "openconnect" {
-            // Stop OpenConnect PID, then rebuild sing-box with Primary only
-            let ocPID = findRunningPID(pidFile: openConnectPIDFile, processMatch: "openconnect", allowSubprocessFallback: true)
-            let stopCmd = ocPID != nil ? "stop-pid" : "stop-pid"
-            let stopArgs = [ocPID.map(String.init) ?? "0", openConnectPIDFile, ocAppliedRoutesFile]
-            runPrivilegedCoreAction(
-                command: stopCmd,
-                args: stopArgs,
-                successMessage: "VPN #2 disconnected"
-            ) {
-                if let primary, primary.proto.isSingBoxProtocol {
-                    self.connectServer(primary)
-                }
-            }
-            return
-        }
-
-        if let primary {
-            if primary.proto.isSingBoxProtocol {
-                // Reload sing-box with only Primary (`proxy`)
-                connectServer(primary)
-            } else if primary.proto.isOpenConnectProtocol {
-                // Primary was OpenConnect/FortiClient, Secondary was sing-box router -> stop sing-box only
-                let sbPID = findRunningPID(pidFile: singBoxPIDFile, processMatch: "sing-box", allowSubprocessFallback: true)
-                runPrivilegedCoreAction(
-                    command: "stop-pid",
-                    args: [sbPID.map(String.init) ?? "0", singBoxPIDFile],
-                    successMessage: "VPN #2 disconnected"
-                ) {
-                    self.saveActiveSession(server: primary, providerKind: "openconnect")
-                }
-            }
-        } else {
-            isBusy = false
-            refresh()
+        if let sec = activeConnections.first(where: { !$0.isDefault }) {
+            disconnectConnection(serverID: sec.serverID)
+        } else if let secID = liveStatus.secondaryServerID {
+            disconnectConnection(serverID: secID)
         }
     }
 
-    private func reloadSingBoxDual(
-        primary: VPNServerConfig,
-        secondary: VPNServerConfig,
-        primaryBindIface: String? = nil,
-        secondaryBindIface: String? = nil
+    /// Rebuilds sing-box.json for an arbitrary list of active VPN connections (including `detour` chaining).
+    func rebuildAndStartMultiSingBox(
+        connections: [VPNLiveConnection],
+        extraGatewayRoute: (server: VPNServerConfig, parentOutboundTag: String, parentDNSTag: String)? = nil,
+        successMessage: String? = nil,
+        onSuccess: (() -> Void)? = nil
     ) {
         guard let sbBin = singBoxBinaryPath else {
             isBusy = false
             setFeedback("sing-box not installed (brew install sing-box)", isError: true)
             return
         }
+        var specs: [VPNURIParser.VPNConnectionSpec] = []
+        for conn in connections {
+            guard let srv = allServers.first(where: { $0.id == conn.serverID }) else { continue }
+            let bindIface: String? = (conn.kind == "openconnect" && !conn.iface.isEmpty) ? conn.iface : nil
+            specs.append(
+                VPNURIParser.VPNConnectionSpec(
+                    server: srv,
+                    outboundTag: conn.outboundTag,
+                    dnsTag: conn.dnsTag,
+                    upstream: conn.upstream,
+                    bindInterface: bindIface,
+                    isDefault: conn.isDefault
+                )
+            )
+        }
+        guard !specs.isEmpty else {
+            isBusy = false
+            return
+        }
+
         isBusy = true
         hasPendingRuleChanges = false
         ensureConfigDir()
 
-        let configObj = VPNURIParser.buildSingBoxConfig(
-            server: primary,
+        var configObj = VPNURIParser.buildMultiSingBoxConfig(
+            connections: specs,
             mode: store.mode,
             bypassRules: store.bypassRules,
             vpnRules: store.vpnRules,
-            secondaryRules: store.secondaryRules,
-            secondaryServer: secondary,
-            primaryBindInterface: primaryBindIface,
-            secondaryBindInterface: secondaryBindIface
+            secondaryRules: store.secondaryRules
         )
+
+        // Optional pre-route for an OpenConnect/FortiClient VPN currently connecting *through* a parent VPN
+        if let extra = extraGatewayRoute,
+           var routeDict = configObj["route"] as? [String: Any],
+           var routeRules = routeDict["rules"] as? [[String: Any]] {
+            var rawHost = extra.server.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let r = rawHost.range(of: "://") { rawHost = String(rawHost[r.upperBound...]) }
+            if let s = rawHost.firstIndex(of: "/") { rawHost = String(rawHost[..<s]) }
+            if let c = rawHost.firstIndex(of: ":"), !rawHost.contains("]") { rawHost = String(rawHost[..<c]) }
+            rawHost = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if !rawHost.isEmpty {
+                let isIPv4 = Self.isValidIPOrCIDR(rawHost) && !rawHost.contains("/") && !rawHost.contains(":")
+                let insertIdx = min(3, routeRules.count)
+                if isIPv4 {
+                    routeRules.insert(["ip_cidr": ["\(rawHost)/32"], "outbound": extra.parentOutboundTag], at: insertIdx)
+                } else {
+                    routeRules.insert(["domain": [rawHost], "outbound": extra.parentOutboundTag], at: insertIdx)
+                    if var dnsDict = configObj["dns"] as? [String: Any] {
+                        var dnsRules = (dnsDict["rules"] as? [[String: Any]]) ?? []
+                        dnsRules.insert(["domain": [rawHost], "server": extra.parentDNSTag], at: 0)
+                        dnsDict["rules"] = dnsRules
+                        configObj["dns"] = dnsDict
+                    }
+                }
+                routeDict["rules"] = routeRules
+                configObj["route"] = routeDict
+            }
+        }
+
         guard let data = try? JSONSerialization.data(withJSONObject: configObj, options: [.prettyPrinted]) else {
             isBusy = false
-            setFeedback("Failed to build dual sing-box config", isError: true)
+            setFeedback("Failed to build multi-VPN sing-box config", isError: true)
             return
         }
         do {
@@ -2293,46 +2954,77 @@ esac
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: singBoxConfigURL.path)
         } catch {
             isBusy = false
-            setFeedback("Failed to write dual sing-box config", isError: true)
+            setFeedback("Failed to write sing-box config", isError: true)
             return
         }
 
-        let secKind = secondaryBindIface != nil ? "openconnect" : "sing-box-mux"
-        saveActiveSession(server: primary, providerKind: "sing-box", secondary: secondary, secondaryKind: secKind)
+        activeConnections = connections
+        saveActiveSession(connections: connections, providerKind: "sing-box")
+        let label = successMessage ?? (connections.count > 1 ? "\(connections.count) VPNs connected" : "Connected to \(connections[0].serverName)")
         runPrivilegedCoreAction(
             command: "start-singbox",
             args: [sbBin, singBoxConfigURL.path, singBoxPIDFile, "\(configDir)/sing-box.log"],
-            successMessage: "Dual VPN active: \(primary.displayName) + \(secondary.displayName)"
-        )
+            successMessage: label,
+            onlyCompleteOnSuccess: onSuccess != nil
+        ) {
+            onSuccess?()
+        }
     }
 
-    private func waitForSecondaryTunnel(
+    private func waitForConnectionTunnel(
         attemptsRemaining: Int,
-        primary: VPNServerConfig,
-        secondary: VPNServerConfig,
+        existingConnections: [VPNLiveConnection],
+        pendingConnection: VPNLiveConnection,
+        excludedInterfaces: Set<String>,
         ocLogPath: String
     ) {
-        let bindIface = Self.detectNonSingBoxTunnelInterface()
-        if !bindIface.isEmpty {
-            reloadSingBoxDual(primary: primary, secondary: secondary, secondaryBindIface: bindIface)
+        let newIface = Self.detectNewTunnelInterface(excluding: excludedInterfaces)
+        if !newIface.isEmpty {
+            var finalized = pendingConnection
+            finalized.iface = newIface
+            finalized.tunnelIP = Self.ipv4Address(forInterface: newIface)
+            let updated = existingConnections + [finalized]
+            let pathNote = finalized.upstream.isSystemNetwork ? "System Network" : "via \(upstreamDisplayName(finalized.upstream))"
+            rebuildAndStartMultiSingBox(
+                connections: updated,
+                successMessage: "Connected \(finalized.slotLabel) \(finalized.serverName) (\(pathNote))"
+            )
             return
         }
-        let ocStillRunning = findRunningPID(pidFile: openConnectPIDFile, processMatch: "openconnect", allowSubprocessFallback: false) != nil
-        if attemptsRemaining <= 0 || (!ocStillRunning && attemptsRemaining < 20) {
+        let pidF = pendingConnection.pidFile ?? openConnectPIDFile
+        let ocStillRunning = findRunningPID(pidFile: pidF, processMatch: "openconnect", allowSubprocessFallback: false) != nil
+        if attemptsRemaining <= 0 || (!ocStillRunning && attemptsRemaining < 22) {
             let reason = Self.lastOpenConnectError(logPath: ocLogPath)
             let message = reason.isEmpty
-                ? "VPN #2 tunnel did not come up (check openconnect.log)"
-                : "VPN #2 failed: \(reason)"
+                ? "\(pendingConnection.slotLabel) tunnel did not come up (check log)"
+                : "\(pendingConnection.slotLabel) failed: \(reason)"
             setFeedback(message, isError: true)
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.waitForSecondaryTunnel(
+            self?.waitForConnectionTunnel(
                 attemptsRemaining: attemptsRemaining - 1,
-                primary: primary,
-                secondary: secondary,
+                existingConnections: existingConnections,
+                pendingConnection: pendingConnection,
+                excludedInterfaces: excludedInterfaces,
                 ocLogPath: ocLogPath
             )
+        }
+    }
+
+    func disconnectAll() {
+        isBusy = true
+        clearActiveSession()
+        activeConnections = []
+        setFeedback("Disconnecting all VPNs…")
+        runPrivilegedCoreAction(
+            command: "stop-all",
+            args: [singBoxPIDFile, openConnectPIDFile, ocAppliedRoutesFile, configDir],
+            successMessage: "All VPNs disconnected"
+        ) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                self?.armKillSwitchIfNeeded()
+            }
         }
     }
 
@@ -2439,17 +3131,9 @@ esac
             return
         }
 
-        // If Dual VPN is active with an OpenConnect/FortiClient secondary, stop BOTH daemons cleanly
-        if status.secondaryConnected && status.secondaryKind == "openconnect" {
-            runPrivilegedCoreAction(
-                command: "stop-all",
-                args: [singBoxPIDFile, openConnectPIDFile, ocAppliedRoutesFile],
-                successMessage: "Disconnected both VPNs"
-            ) { [weak self] in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self?.armKillSwitchIfNeeded()
-                }
-            }
+        // If multiple VPNs are active (or any OpenConnect/FortiClient connection), stop ALL cleanly
+        if activeConnections.count > 1 || (status.secondaryConnected && status.secondaryKind == "openconnect") {
+            disconnectAll()
             return
         }
 
@@ -2503,7 +3187,7 @@ esac
             DispatchQueue.main.async {
                 self.runPrivilegedCoreAction(
                     command: "reset-network",
-                    args: [self.singBoxPIDFile, self.openConnectPIDFile, self.ocAppliedRoutesFile],
+                    args: [self.singBoxPIDFile, self.openConnectPIDFile, self.ocAppliedRoutesFile, self.configDir],
                     successMessage: "VPN killed & macOS network config reset to clean defaults"
                 ) {
                     self.isResettingNetwork = false
@@ -2591,10 +3275,12 @@ esac
             let logF = args.count > 6 ? args[6] : "/tmp/overlay-openconnect.log"
             let gwIP = args.count > 7 ? args[7] : ""
             let appliedF = args.count > 8 ? args[8] : ""
-            let vpncB64 = Data(Self.secondaryVPNCScript.utf8).base64EncodedString()
-            let vpncSec = "/tmp/overlay-vpnc-secondary.sh"
+            let routeMode = args.count > 9 ? args[9] : "lan"
+            let vpncSec = args.count > 10 ? args[10] : "/tmp/overlay-vpnc-secondary.sh"
+            let scriptBody = routeMode == "parent" ? Self.secondaryParentVPNCScript : Self.secondaryVPNCScript
+            let vpncB64 = Data(scriptBody.utf8).base64EncodedString()
             let pinCmd: String
-            if !gwIP.isEmpty {
+            if routeMode != "parent" && !gwIP.isEmpty {
                 let rec = appliedF.isEmpty ? "" : " && echo \(q(gwIP + "/32")) >> \(q(appliedF))"
                 pinCmd = "LAN_GW=$(netstat -rn -f inet 2>/dev/null | awk '$1 == \"default\" && $4 !~ /^utun/ && $4 !~ /^lo/ && $2 ~ /^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/ { print $2; exit }'); if [ -n \"$LAN_GW\" ]; then route -n delete -host \(q(gwIP)) >/dev/null 2>&1 || true; route -n add -host \(q(gwIP)) \"$LAN_GW\" >/dev/null 2>&1\(rec); fi; "
             } else {
@@ -2620,13 +3306,17 @@ esac
         case "stop-all":
             let sbPid = args[0], ocPid = args[1]
             let appliedF = args.count > 2 ? args[2] : ""
+            let cfgDir = args.count > 3 ? args[3] : ""
             let clearCmd = appliedF.isEmpty ? "" : "; if [ -f \(q(appliedF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \(q(appliedF)); rm -f \(q(appliedF)); fi"
-            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid))\(clearCmd)"
+            let extraClear = cfgDir.isEmpty ? "" : "; for af in \(q(cfgDir))/oc_applied_*.txt; do [ -f \"$af\" ] || continue; while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \"$af\"; rm -f \"$af\"; done; rm -f \(q(cfgDir))/openconnect-*.pid"
+            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid))\(clearCmd)\(extraClear)"
         case "reset-network":
             let sbPid = args[0], ocPid = args[1]
             let appliedF = args.count > 2 ? args[2] : ""
+            let cfgDir = args.count > 3 ? args[3] : ""
             let clearCmd = appliedF.isEmpty ? "" : "if [ -f \(q(appliedF)) ]; then while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \(q(appliedF)); rm -f \(q(appliedF)); fi; "
-            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; sleep 0.3; pkill -KILL -f 'sing-box run' 2>/dev/null || true; pkill -KILL openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid)); \(clearCmd)route -n delete 0.0.0.0/1 2>/dev/null || true; route -n delete 128.0.0.0/1 2>/dev/null || true; route -n delete 172.19.0.0/30 2>/dev/null || true; route -n delete -inet6 ::/1 2>/dev/null || true; route -n delete -inet6 8000::/1 2>/dev/null || true; networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\\*' | while IFS= read -r svc; do [ -n \"$svc\" ] || continue; networksetup -setdnsservers \"$svc\" Empty 2>/dev/null || true; networksetup -setsearchdomains \"$svc\" Empty 2>/dev/null || true; networksetup -setwebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsecurewebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsocksfirewallproxystate \"$svc\" off 2>/dev/null || true; networksetup -setautoproxystate \"$svc\" off 2>/dev/null || true; done; dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
+            let extraClear = cfgDir.isEmpty ? "" : "for af in \(q(cfgDir))/oc_applied_*.txt; do [ -f \"$af\" ] || continue; while IFS= read -r c; do [ -n \"$c\" ] && route -n delete -net \"$c\" >/dev/null 2>&1 || true; done < \"$af\"; rm -f \"$af\"; done; rm -f \(q(cfgDir))/openconnect-*.pid; "
+            return "pkill -TERM -f 'sing-box run' 2>/dev/null || true; pkill -INT openconnect 2>/dev/null || pkill -TERM openconnect 2>/dev/null || true; sleep 0.3; pkill -KILL -f 'sing-box run' 2>/dev/null || true; pkill -KILL openconnect 2>/dev/null || true; rm -f \(q(sbPid)) \(q(ocPid)); \(clearCmd)\(extraClear)route -n delete 0.0.0.0/1 2>/dev/null || true; route -n delete 128.0.0.0/1 2>/dev/null || true; route -n delete 172.19.0.0/30 2>/dev/null || true; route -n delete -inet6 ::/1 2>/dev/null || true; route -n delete -inet6 8000::/1 2>/dev/null || true; networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\\*' | while IFS= read -r svc; do [ -n \"$svc\" ] || continue; networksetup -setdnsservers \"$svc\" Empty 2>/dev/null || true; networksetup -setsearchdomains \"$svc\" Empty 2>/dev/null || true; networksetup -setwebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsecurewebproxystate \"$svc\" off 2>/dev/null || true; networksetup -setsocksfirewallproxystate \"$svc\" off 2>/dev/null || true; networksetup -setautoproxystate \"$svc\" off 2>/dev/null || true; done; dscacheutil -flushcache 2>/dev/null || true; killall -HUP mDNSResponder 2>/dev/null || true"
         default:
             return "true"
         }
@@ -2787,9 +3477,8 @@ esac
         }.resume()
     }
 
-    /// Finds an active non-sing-box IPv4 `utun*` interface (e.g. OpenConnect / FortiClient).
-    /// Excludes sing-box's `172.19.0.1` and macOS link-local `169.254.x.x` addresses.
-    private static func detectNonSingBoxTunnelInterface() -> String {
+    /// Finds a newly created non-sing-box IPv4 `utun*` interface excluding any already-used interfaces.
+    private static func detectNewTunnelInterface(excluding used: Set<String>) -> String {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
             return ""
@@ -2806,7 +3495,7 @@ esac
                let sa = addr.pointee.ifa_addr,
                Int32(sa.pointee.sa_family) == AF_INET {
                 let name = String(cString: namePtr)
-                if name.hasPrefix("utun") {
+                if name.hasPrefix("utun") && !used.contains(name) {
                     var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
                         let ip = String(cString: hostBuffer)
@@ -2819,6 +3508,12 @@ esac
             cursor = addr.pointee.ifa_next
         }
         return ""
+    }
+
+    /// Finds an active non-sing-box IPv4 `utun*` interface (e.g. OpenConnect / FortiClient).
+    /// Excludes sing-box's `172.19.0.1` and macOS link-local `169.254.x.x` addresses.
+    private static func detectNonSingBoxTunnelInterface() -> String {
+        detectNewTunnelInterface(excluding: [])
     }
 
     /// Zero-subprocess check for an active IPv4 `utun*` interface via Darwin `getifaddrs`.

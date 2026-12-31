@@ -250,8 +250,19 @@ enum VPNURIParser {
         }
     }
 
-    // MARK: - Standalone sing-box JSON Generator (Single & Dual Simultaneous VPN Split-Tunnel)
+    // MARK: - Standalone sing-box JSON Generator (Single, Dual & Multi-VPN Chained Split-Tunnel)
 
+    /// Specification for one active VPN tunnel managed by sing-box.
+    struct VPNConnectionSpec {
+        let server: VPNServerConfig
+        let outboundTag: String
+        let dnsTag: String
+        let upstream: VPNUpstream
+        let bindInterface: String?
+        let isDefault: Bool
+    }
+
+    /// Backwards-compatible single/dual wrapper around `buildMultiSingBoxConfig`.
     static func buildSingBoxConfig(
         server: VPNServerConfig,
         mode: VPNRouteMode,
@@ -262,81 +273,174 @@ enum VPNURIParser {
         primaryBindInterface: String? = nil,
         secondaryBindInterface: String? = nil
     ) -> [String: Any] {
-        var primaryOutbound: [String: Any]
-        if let bindIface = primaryBindInterface, !bindIface.isEmpty {
-            primaryOutbound = ["type": "direct", "tag": "proxy", "bind_interface": bindIface]
-        } else {
-            primaryOutbound = buildOutbound(for: server)
-            primaryOutbound["tag"] = "proxy"
+        var specs: [VPNConnectionSpec] = [
+            VPNConnectionSpec(
+                server: server,
+                outboundTag: "proxy",
+                dnsTag: "remote",
+                upstream: .systemNetwork,
+                bindInterface: primaryBindInterface,
+                isDefault: true
+            )
+        ]
+        if let sec = secondaryServer, (secondaryBindInterface != nil || sec.proto.isSingBoxProtocol) {
+            specs.append(
+                VPNConnectionSpec(
+                    server: sec,
+                    outboundTag: "proxy2",
+                    dnsTag: "remote2",
+                    upstream: .systemNetwork,
+                    bindInterface: secondaryBindInterface,
+                    isDefault: false
+                )
+            )
+        }
+        return buildMultiSingBoxConfig(
+            connections: specs,
+            mode: mode,
+            bypassRules: bypassRules,
+            vpnRules: vpnRules,
+            secondaryRules: secondaryRules
+        )
+    }
+
+    /// Builds a unified sing-box configuration supporting ANY number of simultaneous VPN tunnels,
+    /// optional VPN-over-VPN chaining (`detour` for sing-box protocols, parent-routed gateway rules
+    /// for OpenConnect/FortiClient), and per-connection split-tunnel routing rules.
+    static func buildMultiSingBoxConfig(
+        connections: [VPNConnectionSpec],
+        mode: VPNRouteMode,
+        bypassRules: [VPNRule],
+        vpnRules: [VPNRule],
+        secondaryRules: [VPNRule] = []
+    ) -> [String: Any] {
+        guard !connections.isEmpty else {
+            return [
+                "log": ["level": "warn"],
+                "dns": ["servers": [["tag": "local", "type": "local"]], "final": "local"],
+                "inbounds": [["type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "auto_route": true, "strict_route": false]],
+                "outbounds": [["type": "direct", "tag": "direct"]],
+                "route": ["auto_detect_interface": true, "default_domain_resolver": ["server": "local"], "final": "direct", "rules": []]
+            ]
         }
 
-        var outbounds: [[String: Any]] = [primaryOutbound]
-        var hasSecondary = false
-        var secondaryIsNoUDP = false
+        let defaultSpec = connections.first(where: \.isDefault) ?? connections[0]
+        let defaultOutboundTag = defaultSpec.outboundTag
+        let defaultDNSTag = defaultSpec.dnsTag
+        let legacySecondarySpec: VPNConnectionSpec? = connections.first(where: { !$0.isDefault })
 
-        if let bindIface = secondaryBindInterface, !bindIface.isEmpty {
-            outbounds.append(["type": "direct", "tag": "proxy2", "bind_interface": bindIface])
-            hasSecondary = true
-        } else if let sec = secondaryServer, sec.proto.isSingBoxProtocol {
-            var secOut = buildOutbound(for: sec)
-            secOut["tag"] = "proxy2"
-            outbounds.append(secOut)
-            hasSecondary = true
-            secondaryIsNoUDP = (sec.proto == .ssh || sec.proto == .http)
+        var specByServerID: [String: VPNConnectionSpec] = [:]
+        for c in connections {
+            specByServerID[c.server.id] = c
+        }
+
+        // Cycle-safe check before emitting any `detour` or parent gateway rule
+        func safeParentSpec(for spec: VPNConnectionSpec) -> VPNConnectionSpec? {
+            guard case .vpn(let startParentID) = spec.upstream,
+                  startParentID != spec.server.id,
+                  let parent = specByServerID[startParentID] else {
+                return nil
+            }
+            var visited: Set<String> = [spec.server.id]
+            var cursor: VPNConnectionSpec? = parent
+            while let cur = cursor {
+                if !visited.insert(cur.server.id).inserted {
+                    return nil // cycle detected -> safely fall back to system network
+                }
+                if case .vpn(let nextID) = cur.upstream {
+                    cursor = specByServerID[nextID]
+                } else {
+                    break
+                }
+            }
+            return parent
+        }
+
+        var outbounds: [[String: Any]] = []
+        var dnsServers: [[String: Any]] = []
+        var externalGatewayRoutes: [(host: String, isIPv4: Bool, outboundTag: String, dnsTag: String)] = []
+
+        for spec in connections {
+            let parent = safeParentSpec(for: spec)
+            var out: [String: Any]
+            if let bindIface = spec.bindInterface, !bindIface.isEmpty {
+                out = ["type": "direct", "tag": spec.outboundTag, "bind_interface": bindIface]
+                // Route this external OpenConnect/FortiClient gateway through its chosen upstream:
+                // either `direct` (System Network) or `<parent.outboundTag>` (VPN-over-VPN chaining).
+                if let host = extractCleanGatewayHost(from: spec.server.address) {
+                    let isIPv4 = VPNService.isValidIPOrCIDR(host) && !host.contains("/") && !host.contains(":")
+                    let targetOut = parent?.outboundTag ?? "direct"
+                    let targetDNS = parent?.dnsTag ?? "local"
+                    externalGatewayRoutes.append((host: host, isIPv4: isIPv4, outboundTag: targetOut, dnsTag: targetDNS))
+                }
+            } else {
+                out = buildOutbound(for: spec.server)
+                out["tag"] = spec.outboundTag
+                if let parent {
+                    out["detour"] = parent.outboundTag
+                }
+            }
+            outbounds.append(out)
+            dnsServers.append([
+                "tag": spec.dnsTag,
+                "type": "tcp",
+                "server": "1.1.1.1",
+                "detour": spec.outboundTag
+            ])
         }
         outbounds.append(["type": "direct", "tag": "direct"])
+        dnsServers.append(["tag": "local", "type": "local"])
 
-        // Collect enabled rules with exact specificity so:
-        //  1) More specific domain/CIDR ALWAYS wins (e.g. `vpn.iust.ac.ir -> DIR` beats `*.iust.ac.ir -> V2`,
-        //     and `*.iust.ac.ir -> V2` beats `*.ir -> DIR`, preventing both leaks AND self-routing loops).
-        //  2) On equal specificity, explicit VPN rules win: `V2 (proxy2)` > `V1 (proxy)` > `DIR (direct)`.
+        struct ResolvedTarget: Equatable {
+            let outboundTag: String
+            let dnsTag: String
+            let priority: Int // 3 = specific non-default VPN, 2 = default VPN, 1 = direct
+        }
+
+        let directTarget = ResolvedTarget(outboundTag: "direct", dnsTag: "local", priority: 1)
+        let defaultVPNTarget = ResolvedTarget(outboundTag: defaultOutboundTag, dnsTag: defaultDNSTag, priority: 2)
+
+        func resolveTarget(for rule: VPNRule, isCustomBucket: Bool) -> ResolvedTarget {
+            if let sid = rule.targetServerID, !sid.isEmpty {
+                if let matched = specByServerID[sid] {
+                    let prio = matched.isDefault ? 2 : 3
+                    return ResolvedTarget(outboundTag: matched.outboundTag, dnsTag: matched.dnsTag, priority: prio)
+                }
+                // Target VPN currently disconnected -> safely fall back to default VPN
+                return defaultVPNTarget
+            }
+            if isCustomBucket || rule.routeTarget == .secondary {
+                if let sec = legacySecondarySpec {
+                    return ResolvedTarget(outboundTag: sec.outboundTag, dnsTag: sec.dnsTag, priority: 3)
+                }
+                return defaultVPNTarget
+            }
+            let rt = rule.resolvedTarget(for: mode)
+            switch rt {
+            case .direct:
+                return directTarget
+            case .primary, .auto, .server:
+                return defaultVPNTarget
+            case .secondary:
+                if let sec = legacySecondarySpec {
+                    return ResolvedTarget(outboundTag: sec.outboundTag, dnsTag: sec.dnsTag, priority: 3)
+                }
+                return defaultVPNTarget
+            }
+        }
+
         struct DomainEntry {
             enum Kind: Int { case suffix = 0, keyword = 1, regex = 2 }
             let kind: Kind
             let value: String
             let specificity: Int
-            let target: VPNRuleTarget
-            var priority: Int {
-                switch target {
-                case .secondary: return 3
-                case .primary, .auto: return 2
-                case .direct: return 1
-                }
-            }
-            var outboundTag: String {
-                switch target {
-                case .secondary: return "proxy2"
-                case .primary, .auto: return "proxy"
-                case .direct: return "direct"
-                }
-            }
-            var dnsTag: String {
-                switch target {
-                case .secondary: return "remote2"
-                case .primary, .auto: return "remote"
-                case .direct: return "local"
-                }
-            }
+            let target: ResolvedTarget
         }
 
         struct CIDREntry {
             let cidr: String
             let prefixLen: Int
-            let target: VPNRuleTarget
-            var priority: Int {
-                switch target {
-                case .secondary: return 3
-                case .primary, .auto: return 2
-                case .direct: return 1
-                }
-            }
-            var outboundTag: String {
-                switch target {
-                case .secondary: return "proxy2"
-                case .primary, .auto: return "proxy"
-                case .direct: return "direct"
-                }
-            }
+            let target: ResolvedTarget
         }
 
         func cidrPrefixLen(_ cidr: String) -> Int {
@@ -347,34 +451,26 @@ enum VPNURIParser {
             return n
         }
 
-        // Separate Secondary (VPN 2) and Primary (VPN 1) buckets so:
-        //  1) External VPN #2 gateway (`vpn.iust.ac.ir`) is ALWAYS bypassed directly first (prevents self-loop).
-        //  2) ALL enabled `VPN 2 URLs` (`proxy2`) are ALWAYS evaluated BEFORE `VPN 1 Rules` (Bypass or V1).
-        //     A URL in VPN 1 Bypass only bypasses VPN 1 — it NEVER blocks a matching VPN 2 URL rule!
-        //  3) Within each bucket, more-specific domains/CIDRs match first.
-        var secondaryDomainEntries: [DomainEntry] = []
+        var customDomainEntries: [DomainEntry] = []
         var primaryDomainEntries: [DomainEntry] = []
-        var secondaryCIDREntries: [CIDREntry] = []
-        var vpnCIDREntries: [CIDREntry] = []    // Primary V1 CIDRs (BEFORE ip_is_private: true)
-        var directCIDREntries: [CIDREntry] = [] // Primary Direct CIDRs (AFTER ip_is_private: true)
+        var customCIDREntries: [CIDREntry] = []
+        var vpnCIDREntries: [CIDREntry] = []
+        var directCIDREntries: [CIDREntry] = []
 
-        func appendRule(_ rule: VPNRule, isSecondaryBucket: Bool) {
+        func appendRule(_ rule: VPNRule, isCustomBucket: Bool) {
             let t = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { return }
 
-            var resolved = isSecondaryBucket ? VPNRuleTarget.secondary : rule.resolvedTarget(for: mode)
-            // If rule targets Secondary VPN but no Secondary VPN is active, safely fall back to Primary
-            if resolved == .secondary && !hasSecondary {
-                resolved = .primary
-            }
+            let resolved = resolveTarget(for: rule, isCustomBucket: isCustomBucket)
+            let isNonDefaultVPN = (resolved.outboundTag != "direct" && resolved.outboundTag != defaultOutboundTag)
 
             if rule.type == .service || t.lowercased().hasPrefix("service:") {
                 let key = t.lowercased().hasPrefix("service:") ? String(t.dropFirst("service:".count)) : t.lowercased()
                 for r in VPNRuleServices.cachedRanges(for: key) {
                     let entry = CIDREntry(cidr: r, prefixLen: cidrPrefixLen(r), target: resolved)
-                    if isSecondaryBucket && resolved == .secondary {
-                        secondaryCIDREntries.append(entry)
-                    } else if resolved == .direct {
+                    if isNonDefaultVPN || isCustomBucket {
+                        customCIDREntries.append(entry)
+                    } else if resolved.outboundTag == "direct" {
                         directCIDREntries.append(entry)
                     } else {
                         vpnCIDREntries.append(entry)
@@ -383,9 +479,9 @@ enum VPNURIParser {
             } else if rule.type == .ipCidr && VPNService.isValidIPOrCIDR(t) {
                 let norm = t.contains("/") ? t : "\(t)/32"
                 let entry = CIDREntry(cidr: norm, prefixLen: cidrPrefixLen(norm), target: resolved)
-                if isSecondaryBucket && resolved == .secondary {
-                    secondaryCIDREntries.append(entry)
-                } else if resolved == .direct {
+                if isNonDefaultVPN || isCustomBucket {
+                    customCIDREntries.append(entry)
+                } else if resolved.outboundTag == "direct" {
                     directCIDREntries.append(entry)
                 } else {
                     vpnCIDREntries.append(entry)
@@ -403,23 +499,23 @@ enum VPNURIParser {
                 case .regex(let rx):
                     entry = DomainEntry(kind: .regex, value: rx, specificity: rx.count, target: resolved)
                 }
-                if isSecondaryBucket {
-                    secondaryDomainEntries.append(entry)
+                if isNonDefaultVPN || isCustomBucket {
+                    customDomainEntries.append(entry)
                 } else {
                     primaryDomainEntries.append(entry)
                 }
             }
         }
 
-        // 1. Secondary VPN #2 include list (evaluated BEFORE Primary rules)
+        // 1. Per-connection rules (VPN 2, VPN 3, ...) ALWAYS evaluated before Default/Primary rules.
         for rule in secondaryRules where rule.enabled {
-            appendRule(rule, isSecondaryBucket: true)
+            appendRule(rule, isCustomBucket: true)
         }
 
-        // 2. Primary VPN rules (controlled by VPN Default / Direct Default mode)
+        // 2. Primary/Default VPN rules (mode-dependent: Bypass list in VPN Default, VPN list in Direct Default).
         let primaryList = (mode == .vpnDefault ? bypassRules : vpnRules).filter { $0.enabled }
         for rule in primaryList {
-            appendRule(rule, isSecondaryBucket: false)
+            appendRule(rule, isCustomBucket: false)
         }
 
         var dnsRules: [[String: Any]] = []
@@ -429,53 +525,37 @@ enum VPNURIParser {
             ["port": 53, "action": "hijack-dns"]
         ]
 
-        // Always keep an external OpenConnect/FortiClient VPN #2 gateway directly on the ISP interface
-        // so reloading sing-box never loops VPN #2's own TLS tunnel through VPN #1 or itself.
-        if let sec = secondaryServer, secondaryBindInterface != nil {
-            var rawHost = sec.address.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let schemeRange = rawHost.range(of: "://") {
-                rawHost = String(rawHost[schemeRange.upperBound...])
-            }
-            if let slashIdx = rawHost.firstIndex(of: "/") {
-                rawHost = String(rawHost[..<slashIdx])
-            }
-            if let colonIdx = rawHost.firstIndex(of: ":"), !rawHost.contains("]") {
-                rawHost = String(rawHost[..<colonIdx])
-            }
-            rawHost = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            if !rawHost.isEmpty {
-                let isIPv4 = rawHost.split(separator: ".").count == 4 && rawHost.allSatisfy { $0.isNumber || $0 == "." }
-                if isIPv4 {
-                    routeRules.append(["ip_cidr": ["\(rawHost)/32"], "outbound": "direct"])
-                } else {
-                    dnsRules.append(["domain": [rawHost], "server": "local"])
-                    routeRules.append(["domain": [rawHost], "outbound": "direct"])
-                }
+        // Emit external OpenConnect/FortiClient gateway routes FIRST so each tunnel's own TLS traffic
+        // reaches either System Network (`direct`) or its chosen parent VPN without ever looping.
+        for gw in externalGatewayRoutes {
+            if gw.isIPv4 {
+                routeRules.append(["ip_cidr": ["\(gw.host)/32"], "outbound": gw.outboundTag])
+            } else {
+                dnsRules.append(["domain": [gw.host], "server": gw.dnsTag])
+                routeRules.append(["domain": [gw.host], "outbound": gw.outboundTag])
             }
         }
 
-        // Group adjacent sorted domain rules sharing (kind, outboundTag, dnsTag) to keep JSON compact & fast
         func emitDomainBucket(_ entries: [DomainEntry], kind: DomainEntry.Kind, fieldName: String) {
             var bestMap: [String: DomainEntry] = [:]
             for e in entries where e.kind == kind {
                 if let existing = bestMap[e.value] {
-                    if e.priority > existing.priority { bestMap[e.value] = e }
+                    if e.target.priority > existing.target.priority { bestMap[e.value] = e }
                 } else {
                     bestMap[e.value] = e
                 }
             }
             let sorted = bestMap.values.sorted { a, b in
                 if a.specificity != b.specificity { return a.specificity > b.specificity }
-                if a.priority != b.priority { return a.priority > b.priority }
+                if a.target.priority != b.target.priority { return a.target.priority > b.target.priority }
                 return a.value < b.value
             }
-            var curTarget: VPNRuleTarget? = nil
+            var curTarget: ResolvedTarget? = nil
             var curValues: [String] = []
             func flush() {
                 guard let tgt = curTarget, !curValues.isEmpty else { return }
-                let sample = DomainEntry(kind: kind, value: "", specificity: 0, target: tgt)
-                dnsRules.append([fieldName: curValues, "server": sample.dnsTag])
-                routeRules.append([fieldName: curValues, "outbound": sample.outboundTag])
+                dnsRules.append([fieldName: curValues, "server": tgt.dnsTag])
+                routeRules.append([fieldName: curValues, "outbound": tgt.outboundTag])
                 curValues.removeAll()
             }
             for e in sorted {
@@ -488,10 +568,9 @@ enum VPNURIParser {
             flush()
         }
 
-        // Emit ALL VPN 2 URLs BEFORE any VPN 1 Bypass/Proxy rules
-        emitDomainBucket(secondaryDomainEntries, kind: .suffix, fieldName: "domain_suffix")
-        emitDomainBucket(secondaryDomainEntries, kind: .regex, fieldName: "domain_regex")
-        emitDomainBucket(secondaryDomainEntries, kind: .keyword, fieldName: "domain_keyword")
+        emitDomainBucket(customDomainEntries, kind: .suffix, fieldName: "domain_suffix")
+        emitDomainBucket(customDomainEntries, kind: .regex, fieldName: "domain_regex")
+        emitDomainBucket(customDomainEntries, kind: .keyword, fieldName: "domain_keyword")
 
         emitDomainBucket(primaryDomainEntries, kind: .suffix, fieldName: "domain_suffix")
         emitDomainBucket(primaryDomainEntries, kind: .regex, fieldName: "domain_regex")
@@ -501,22 +580,21 @@ enum VPNURIParser {
             var bestMap: [String: CIDREntry] = [:]
             for e in list {
                 if let ex = bestMap[e.cidr] {
-                    if e.priority > ex.priority { bestMap[e.cidr] = e }
+                    if e.target.priority > ex.target.priority { bestMap[e.cidr] = e }
                 } else {
                     bestMap[e.cidr] = e
                 }
             }
             let sorted = bestMap.values.sorted { a, b in
                 if a.prefixLen != b.prefixLen { return a.prefixLen > b.prefixLen }
-                if a.priority != b.priority { return a.priority > b.priority }
+                if a.target.priority != b.target.priority { return a.target.priority > b.target.priority }
                 return a.cidr < b.cidr
             }
-            var curTarget: VPNRuleTarget? = nil
+            var curTarget: ResolvedTarget? = nil
             var curValues: [String] = []
             func flush() {
                 guard let tgt = curTarget, !curValues.isEmpty else { return }
-                let outTag = tgt == .secondary ? "proxy2" : (tgt == .direct ? "direct" : "proxy")
-                routeRules.append(["ip_cidr": curValues, "outbound": outTag])
+                routeRules.append(["ip_cidr": curValues, "outbound": tgt.outboundTag])
                 curValues.removeAll()
             }
             for e in sorted {
@@ -529,35 +607,24 @@ enum VPNURIParser {
             flush()
         }
 
-        // 1. Explicit VPN 2 CIDRs ALWAYS win first, then VPN 1 CIDRs (both before `ip_is_private: true`)
-        emitCIDRs(secondaryCIDREntries)
+        emitCIDRs(customCIDREntries)
         emitCIDRs(vpnCIDREntries)
 
-        // 2. Intercept ISP DNS-poisoning sinkhole IPs (10.10.34.34-36) BEFORE `ip_is_private: true`
-        //    so stale pre-VPN cached lookups (e.g. youtube.com -> 10.10.34.36) still route via proxy using sniffed SNI.
-        routeRules.append(["ip_cidr": ["10.10.34.34/32", "10.10.34.35/32", "10.10.34.36/32"], "outbound": "proxy"])
+        // Intercept ISP DNS-poisoning sinkhole IPs (10.10.34.34-36) before `ip_is_private: true`.
+        routeRules.append(["ip_cidr": ["10.10.34.34/32", "10.10.34.35/32", "10.10.34.36/32"], "outbound": defaultOutboundTag])
         routeRules.append(["ip_is_private": true, "outbound": "direct"])
 
-        // 3. Direct / Bypass CIDRs (more-specific /32 before /24 etc.)
         emitCIDRs(directCIDREntries)
 
-        // 4. Reject QUIC/UDP 443 when the chosen proxy cannot carry UDP (e.g. SSH / HTTP)
-        let primaryIsNoUDP = (primaryBindInterface == nil) && (server.proto == .ssh || server.proto == .http)
-        if primaryIsNoUDP || secondaryIsNoUDP {
+        // Reject QUIC/UDP 443 when the default outbound cannot carry UDP (e.g. SSH / HTTP).
+        let defaultIsNoUDP = (defaultSpec.bindInterface == nil) && (defaultSpec.server.proto == .ssh || defaultSpec.server.proto == .http)
+        if defaultIsNoUDP {
             routeRules.append(["network": "udp", "port": 443, "action": "reject"])
         }
 
-        var dnsServers: [[String: Any]] = [
-            ["tag": "remote", "type": "tcp", "server": "1.1.1.1", "detour": "proxy"]
-        ]
-        if hasSecondary {
-            dnsServers.append(["tag": "remote2", "type": "tcp", "server": "1.1.1.1", "detour": "proxy2"])
-        }
-        dnsServers.append(["tag": "local", "type": "local"])
-
         var dnsConfig: [String: Any] = [
             "servers": dnsServers,
-            "final": mode == .vpnDefault ? "remote" : "local"
+            "final": mode == .vpnDefault ? defaultDNSTag : "local"
         ]
         if !dnsRules.isEmpty {
             dnsConfig["rules"] = dnsRules
@@ -579,10 +646,25 @@ enum VPNURIParser {
             "route": [
                 "auto_detect_interface": true,
                 "default_domain_resolver": ["server": "local"],
-                "final": mode == .vpnDefault ? "proxy" : "direct",
+                "final": mode == .vpnDefault ? defaultOutboundTag : "direct",
                 "rules": routeRules
             ]
         ]
+    }
+
+    private static func extractCleanGatewayHost(from rawAddress: String) -> String? {
+        var rawHost = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let schemeRange = rawHost.range(of: "://") {
+            rawHost = String(rawHost[schemeRange.upperBound...])
+        }
+        if let slashIdx = rawHost.firstIndex(of: "/") {
+            rawHost = String(rawHost[..<slashIdx])
+        }
+        if let colonIdx = rawHost.firstIndex(of: ":"), !rawHost.contains("]") {
+            rawHost = String(rawHost[..<colonIdx])
+        }
+        rawHost = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return rawHost.isEmpty ? nil : rawHost
     }
 
     /// Generates a lightweight sing-box Kill-Switch guard config used while VPN is disconnected:

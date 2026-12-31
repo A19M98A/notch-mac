@@ -343,20 +343,86 @@ enum SingBoxDomainMatcher: Equatable {
     }
 }
 
+/// Which network path a VPN connection dials its own upstream tunnel through.
+enum VPNUpstream: Codable, Equatable, Hashable {
+    case systemNetwork
+    case vpn(serverID: String)
+
+    var parentServerID: String? {
+        if case .vpn(let id) = self { return id }
+        return nil
+    }
+
+    var isSystemNetwork: Bool {
+        if case .systemNetwork = self { return true }
+        return false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case serverID
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "system"
+        if kind == "vpn", let id = try c.decodeIfPresent(String.self, forKey: .serverID), !id.isEmpty {
+            self = .vpn(serverID: id)
+        } else {
+            self = .systemNetwork
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .systemNetwork:
+            try c.encode("system", forKey: .kind)
+        case .vpn(let id):
+            try c.encode("vpn", forKey: .kind)
+            try c.encode(id, forKey: .serverID)
+        }
+    }
+}
+
+/// Live state for one active VPN tunnel inside a multi-VPN session.
+struct VPNLiveConnection: Identifiable, Codable, Equatable {
+    var id: String { serverID }
+    var serverID: String
+    var serverName: String
+    var proto: VPNProtocol
+    var slotIndex: Int          // 1-based display slot (V1, V2, V3...)
+    var outboundTag: String     // e.g. "vpn_1", "vpn_2", "vpn_3"
+    var dnsTag: String          // e.g. "remote_1", "remote_2", "remote_3"
+    var upstream: VPNUpstream = .systemNetwork
+    var kind: String            // "sing-box-mux" | "openconnect" | "systemVPN"
+    var iface: String = ""
+    var tunnelIP: String = ""
+    var pid: Int? = nil
+    var pidFile: String? = nil
+    var appliedRoutesFile: String? = nil
+    var logFile: String? = nil
+    var isDefault: Bool = false
+
+    var slotLabel: String { "V\(slotIndex)" }
+}
+
 enum VPNRuleTarget: String, Codable, CaseIterable, Identifiable {
     case auto = "auto"           // Follows mode default (Direct in VPN Default; Primary in Direct Default)
-    case direct = "direct"       // Always Direct (ISP)
-    case primary = "primary"     // Always Primary VPN (#1)
-    case secondary = "secondary" // Always Secondary VPN (#2)
+    case direct = "direct"       // Always Direct (Original System Network / Bypass)
+    case primary = "primary"     // Always Default / Primary VPN (#1)
+    case secondary = "secondary" // Legacy Secondary VPN (#2)
+    case server = "server"       // Specific VPN server identified by `VPNRule.targetServerID`
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
         case .auto: return "Auto (Mode Default)"
-        case .direct: return "Direct (Bypass)"
-        case .primary: return "VPN 1 (Primary)"
+        case .direct: return "Direct (System)"
+        case .primary: return "VPN 1 (Default)"
         case .secondary: return "VPN 2 (Secondary)"
+        case .server: return "Specific VPN"
         }
     }
 
@@ -366,6 +432,7 @@ enum VPNRuleTarget: String, Codable, CaseIterable, Identifiable {
         case .direct: return "DIR"
         case .primary: return "V1"
         case .secondary: return "V2"
+        case .server: return "VPN"
         }
     }
 
@@ -375,6 +442,7 @@ enum VPNRuleTarget: String, Codable, CaseIterable, Identifiable {
         case .direct: return .green
         case .primary: return .cyan
         case .secondary: return .purple
+        case .server: return .orange
         }
     }
 }
@@ -387,6 +455,9 @@ struct VPNRule: Identifiable, Codable, Equatable {
     var tag: String = ""
     var enabled: Bool = true
     var routeTarget: VPNRuleTarget = .auto
+    /// When `routeTarget == .server` (or targeting a specific connection in `secondaryRules`),
+    /// specifies which VPN server ID receives matching traffic.
+    var targetServerID: String? = nil
 
     init(
         id: String = UUID().uuidString,
@@ -395,7 +466,8 @@ struct VPNRule: Identifiable, Codable, Equatable {
         label: String = "",
         tag: String = "",
         enabled: Bool = true,
-        routeTarget: VPNRuleTarget = .auto
+        routeTarget: VPNRuleTarget = .auto,
+        targetServerID: String? = nil
     ) {
         self.id = id
         self.target = target
@@ -404,6 +476,7 @@ struct VPNRule: Identifiable, Codable, Equatable {
         self.tag = tag
         self.enabled = enabled
         self.routeTarget = routeTarget
+        self.targetServerID = targetServerID
     }
 
     init(from decoder: Decoder) throws {
@@ -415,10 +488,14 @@ struct VPNRule: Identifiable, Codable, Equatable {
         tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? ""
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         routeTarget = try c.decodeIfPresent(VPNRuleTarget.self, forKey: .routeTarget) ?? .auto
+        targetServerID = try c.decodeIfPresent(String.self, forKey: .targetServerID)
     }
 
     /// Resolves `.auto` to the effective outbound target for the current route mode.
     func resolvedTarget(for mode: VPNRouteMode) -> VPNRuleTarget {
+        if let sid = targetServerID, !sid.isEmpty {
+            return .server
+        }
         if routeTarget == .auto {
             return mode == .vpnDefault ? .direct : .primary
         }
@@ -509,6 +586,8 @@ struct VPNStoreData: Codable {
     var secondaryRules: [VPNRule] = []
     var selectedServerID: String? = nil
     var secondaryServerID: String? = nil
+    var defaultServerID: String? = nil
+    var serverUpstreams: [String: VPNUpstream] = [:]
     var autoReconnectEnabled: Bool = false
     var healthCheckIntervalSeconds: Int = 20
     var killSwitchEnabled: Bool = false
@@ -528,6 +607,8 @@ struct VPNStoreData: Codable {
         secondaryRules = try c.decodeIfPresent([VPNRule].self, forKey: .secondaryRules) ?? []
         selectedServerID = try c.decodeIfPresent(String.self, forKey: .selectedServerID)
         secondaryServerID = try c.decodeIfPresent(String.self, forKey: .secondaryServerID)
+        defaultServerID = try c.decodeIfPresent(String.self, forKey: .defaultServerID)
+        serverUpstreams = try c.decodeIfPresent([String: VPNUpstream].self, forKey: .serverUpstreams) ?? [:]
         autoReconnectEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReconnectEnabled) ?? false
         healthCheckIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .healthCheckIntervalSeconds) ?? 20
         killSwitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .killSwitchEnabled) ?? false
