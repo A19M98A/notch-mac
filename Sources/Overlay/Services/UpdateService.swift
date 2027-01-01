@@ -239,7 +239,7 @@ final class UpdateService: NSObject, ObservableObject {
         }
 
         let selectedChannel = channel
-        guard let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases?per_page=30") else {
+        guard let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases?per_page=100") else {
             if !silentIfUpToDate {
                 DispatchQueue.main.async { self.state = .error("Invalid release URL.") }
             }
