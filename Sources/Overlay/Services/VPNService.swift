@@ -1744,11 +1744,46 @@ esac
     }
 
     func deleteServer(_ server: VPNServerConfig) {
-        store.servers.removeAll { $0.id == server.id }
-        if store.selectedServerID == server.id {
+        deleteServers([server.id])
+    }
+
+    func deleteServers(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        // Don't delete currently connected servers without disconnecting first
+        let liveIDs = Set(activeConnections.map(\.serverID))
+        let blocked = ids.intersection(liveIDs)
+        let deletable = ids.subtracting(liveIDs)
+
+        guard !deletable.isEmpty else {
+            setFeedback("Disconnect active VPN before deleting it", isError: true)
+            return
+        }
+
+        store.servers.removeAll { deletable.contains($0.id) }
+        for sid in deletable {
+            store.serverGroupIDs.removeValue(forKey: sid)
+            store.serverUpstreams.removeValue(forKey: sid)
+        }
+        for i in store.routingGroups.indices {
+            if let owner = store.routingGroups[i].activeOwnerServerID, deletable.contains(owner) {
+                store.routingGroups[i].activeOwnerServerID = nil
+            }
+        }
+        if let sel = store.selectedServerID, deletable.contains(sel) {
             store.selectedServerID = allServers.first?.id
         }
+        if let sec = store.secondaryServerID, deletable.contains(sec) {
+            store.secondaryServerID = nil
+        }
+        if let def = store.defaultServerID, deletable.contains(def) {
+            store.defaultServerID = nil
+        }
         saveStore()
+        if !blocked.isEmpty {
+            setFeedback("Deleted \(deletable.count) config(s); \(blocked.count) active skipped")
+        } else {
+            setFeedback("Deleted \(deletable.count) config\(deletable.count == 1 ? "" : "s")")
+        }
     }
 
     func importFromClipboard() {

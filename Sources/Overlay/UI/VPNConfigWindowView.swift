@@ -57,6 +57,10 @@ struct VPNConfigWindowView: View {
     @State private var isEditingNew: Bool = false
     @State private var showAddSubSheet: Bool = false
     @State private var collapsedGroups: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "vpn.collapsedConfigGroups") ?? [])
+    @State private var isSelectingConfigs: Bool = false
+    @State private var selectedConfigIDs: Set<String> = []
+    @State private var pendingDeleteConfigIDs: Set<String> = []
+    @State private var showDeleteConfigsAlert: Bool = false
 
     // Add Subscription Sheet state
     @State private var subName: String = ""
@@ -211,6 +215,27 @@ struct VPNConfigWindowView: View {
         }
         .sheet(isPresented: $showSDRSheet) {
             sdrPickerSheet
+        }
+        .alert(
+            pendingDeleteConfigIDs.count == 1 ? "Delete Config?" : "Delete \(pendingDeleteConfigIDs.count) Configs?",
+            isPresented: $showDeleteConfigsAlert
+        ) {
+            Button("Cancel", role: .cancel) {
+                pendingDeleteConfigIDs.removeAll()
+            }
+            Button("Delete", role: .destructive) {
+                let ids = pendingDeleteConfigIDs
+                pendingDeleteConfigIDs.removeAll()
+                vpnService.deleteServers(ids)
+                selectedConfigIDs.subtract(ids)
+                if vpnService.store.servers.isEmpty {
+                    isSelectingConfigs = false
+                }
+            }
+        } message: {
+            Text(pendingDeleteConfigIDs.count == 1
+                 ? "This removes the selected VPN server configuration from your list."
+                 : "This removes \(pendingDeleteConfigIDs.count) selected VPN server configurations from your list. Active connected VPNs are skipped.")
         }
         .sheet(isPresented: $showGroupEditorSheet) {
             RoutingGroupEditorSheet(
@@ -449,6 +474,11 @@ struct VPNConfigWindowView: View {
                     activeConnectionsPanel
                 }
 
+                // 0.5 Multi-select / bulk delete toolbar
+                if !vpnService.store.servers.isEmpty {
+                    configsSelectionToolbar
+                }
+
                 // 1. Local Configs Group
                 let localServers = sorted(vpnService.store.servers.filter { $0.groupID == "local" })
                 groupSection(
@@ -488,6 +518,91 @@ struct VPNConfigWindowView: View {
             .padding(.horizontal, 18)
             .padding(.bottom, 6)
         }
+    }
+
+    private var configsSelectionToolbar: some View {
+        let allIDs: Set<String> = Set(vpnService.store.servers.map(\.id))
+        let validSelected: Set<String> = selectedConfigIDs.intersection(allIDs)
+        let allSelected: Bool = !allIDs.isEmpty && validSelected.count == allIDs.count
+
+        return HStack(spacing: 8) {
+            if isSelectingConfigs {
+                Text("\(validSelected.count) selected")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+
+                Button(allSelected ? "Clear All" : "Select All") {
+                    if allSelected {
+                        selectedConfigIDs.removeAll()
+                    } else {
+                        selectedConfigIDs = allIDs
+                    }
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(Color.white.opacity(0.09)))
+                .foregroundStyle(.cyan)
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    pendingDeleteConfigIDs = validSelected
+                    showDeleteConfigsAlert = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Delete (\(validSelected.count))")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(validSelected.isEmpty ? Color.white.opacity(0.06) : Color.red.opacity(0.24)))
+                    .foregroundStyle(validSelected.isEmpty ? Color.white.opacity(0.32) : .red)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(validSelected.isEmpty)
+
+                Button("Done") {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isSelectingConfigs = false
+                        selectedConfigIDs.removeAll()
+                    }
+                }
+                .font(.system(size: 10, weight: .bold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.white.opacity(0.11)))
+                .foregroundStyle(.white)
+                .buttonStyle(.plain)
+            } else {
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isSelectingConfigs = true
+                        selectedConfigIDs.removeAll()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Select")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.white.opacity(0.07)))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Select multiple configs to delete")
+            }
+        }
+        .padding(.horizontal, 2)
     }
 
     private var activeConnectionsPanel: some View {
@@ -601,7 +716,23 @@ struct VPNConfigWindowView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if let sub = subscription {
+                    if isSelectingConfigs && id != "system" && !servers.isEmpty {
+                        let grpIDs: Set<String> = Set(servers.map(\.id))
+                        let allInGrpSelected: Bool = grpIDs.isSubset(of: selectedConfigIDs)
+                        Button(allInGrpSelected ? "None" : "All") {
+                            if allInGrpSelected {
+                                selectedConfigIDs.subtract(grpIDs)
+                            } else {
+                                selectedConfigIDs.formUnion(grpIDs)
+                            }
+                        }
+                        .font(.system(size: 9.5, weight: .bold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                        .foregroundStyle(allInGrpSelected ? Color.white.opacity(0.75) : .cyan)
+                        .buttonStyle(.plain)
+                    } else if let sub = subscription {
                         Button { vpnService.updateSubscription(sub) } label: {
                             Image(systemName: "arrow.triangle.2.circlepath")
                                 .font(.system(size: 11, weight: .semibold))
@@ -715,14 +846,30 @@ struct VPNConfigWindowView: View {
 
     private func notchServerRow(_ srv: VPNServerConfig) -> some View {
         let isSelected: Bool = vpnService.store.selectedServerID == srv.id
+        let isChecked: Bool = isSelectingConfigs && selectedConfigIDs.contains(srv.id)
         let isConnected: Bool = vpnService.isServerConnected(srv)
         let pingVal: Int? = vpnService.pings[srv.id]
-        let rowFill: Color = isConnected ? Color.green.opacity(0.11) : (isSelected ? Color.white.opacity(0.11) : Color.white.opacity(0.04))
-        let rowStroke: Color = isConnected ? Color.green.opacity(0.45) : (isSelected ? Color.white.opacity(0.22) : Color.white.opacity(0.06))
+        let rowFill: Color = isChecked
+            ? Color.red.opacity(0.10)
+            : (isConnected ? Color.green.opacity(0.11) : (isSelected ? Color.white.opacity(0.11) : Color.white.opacity(0.04)))
+        let rowStroke: Color = isChecked
+            ? Color.red.opacity(0.45)
+            : (isConnected ? Color.green.opacity(0.45) : (isSelected ? Color.white.opacity(0.22) : Color.white.opacity(0.06)))
 
         return HStack(spacing: 10) {
+            if isSelectingConfigs && srv.proto != .systemVPN {
+                Button {
+                    toggleConfigSelection(srv.id)
+                } label: {
+                    Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isChecked ? Color.red : Color.white.opacity(0.35))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
             serverRowMainButton(srv, isSelected: isSelected, isConnected: isConnected, pingVal: pingVal)
-            if srv.proto != .systemVPN {
+            if srv.proto != .systemVPN && !isSelectingConfigs {
                 serverRowActions(srv)
             }
         }
@@ -733,6 +880,14 @@ struct VPNConfigWindowView: View {
                 .fill(rowFill)
                 .overlay(RoundedRectangle(cornerRadius: 11).stroke(rowStroke, lineWidth: 1))
         )
+    }
+
+    private func toggleConfigSelection(_ serverID: String) {
+        if selectedConfigIDs.contains(serverID) {
+            selectedConfigIDs.remove(serverID)
+        } else {
+            selectedConfigIDs.insert(serverID)
+        }
     }
 
     private func serverRowMainButton(
@@ -755,7 +910,11 @@ struct VPNConfigWindowView: View {
         }()
 
         return Button {
-            vpnService.selectServer(srv)
+            if isSelectingConfigs && srv.proto != .systemVPN {
+                toggleConfigSelection(srv.id)
+            } else {
+                vpnService.selectServer(srv)
+            }
         } label: {
             HStack(spacing: 10) {
                 Circle()
@@ -884,6 +1043,22 @@ struct VPNConfigWindowView: View {
             }
             .buttonStyle(.plain)
             .help("Copy URI")
+
+            Button {
+                pendingDeleteConfigIDs = [srv.id]
+                showDeleteConfigsAlert = true
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.red.opacity(0.88))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.red.opacity(0.14)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(liveConn != nil)
+            .opacity(liveConn != nil ? 0.35 : 1.0)
+            .help(liveConn != nil ? "Disconnect before deleting" : "Delete server")
         }
     }
 
