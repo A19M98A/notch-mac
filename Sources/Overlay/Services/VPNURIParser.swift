@@ -730,6 +730,13 @@ enum VPNURIParser {
         outbounds.append(["type": "direct", "tag": "direct"])
         dnsServers.append(["tag": "local", "type": "local"])
 
+        // Track connection order so when two VPN groups or two servers collide,
+        // the most recently connected VPN wins by default.
+        var connectOrderByServerID: [String: Int] = [:]
+        for (idx, c) in connections.enumerated() {
+            connectOrderByServerID[c.server.id] = idx + 1
+        }
+
         // Resolve the active owner connection for every VPN group.
         func groupID(for serverID: String) -> String {
             serverGroupIDs[serverID] ?? VPNRoutingGroup.generalGroupID
@@ -744,7 +751,8 @@ enum VPNURIParser {
                 continue
             }
             let members = connections.filter { groupID(for: $0.server.id) == group.id }
-            if let picked = members.first(where: \.isDefault) ?? members.first {
+            // Default to the most recently connected server in this group
+            if let picked = members.last {
                 ownerByGroupID[group.id] = picked
             }
         }
@@ -759,14 +767,15 @@ enum VPNURIParser {
         struct ResolvedTarget: Equatable {
             let outboundTag: String
             let dnsTag: String
-            let priority: Int // 3 = non-default VPN group, 2 = default VPN group, 1 = direct
+            let priority: Int // 10+order = live VPN group (last connected wins), 1 = direct
         }
 
         let directTarget = ResolvedTarget(outboundTag: "direct", dnsTag: "local", priority: 1)
+        let defaultFallbackOrder = connectOrderByServerID[finalVPNSpec.server.id] ?? 0
         let defaultFallbackTarget = ResolvedTarget(
             outboundTag: finalOutboundTag,
             dnsTag: finalDNSTag,
-            priority: finalIsDirect ? 1 : 2
+            priority: finalIsDirect ? 1 : (10 + defaultFallbackOrder)
         )
 
         func target(for group: VPNRoutingGroup) -> ResolvedTarget {
@@ -774,8 +783,8 @@ enum VPNURIParser {
                 return directTarget
             }
             if let owner = ownerByGroupID[group.id] {
-                let isDefOwner = (!finalIsDirect && owner.outboundTag == finalOutboundTag)
-                return ResolvedTarget(outboundTag: owner.outboundTag, dnsTag: owner.dnsTag, priority: isDefOwner ? 2 : 3)
+                let order = connectOrderByServerID[owner.server.id] ?? 0
+                return ResolvedTarget(outboundTag: owner.outboundTag, dnsTag: owner.dnsTag, priority: 10 + order)
             }
             // Group's VPN is offline -> fall back to Global Default route.
             return defaultFallbackTarget
