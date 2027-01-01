@@ -1744,11 +1744,105 @@ esac
     }
 
     func deleteServer(_ server: VPNServerConfig) {
-        store.servers.removeAll { $0.id == server.id }
-        if store.selectedServerID == server.id {
+        deleteServers([server.id])
+    }
+
+    func deleteServers(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        // Don't delete currently connected servers without disconnecting first
+        let liveIDs = Set(activeConnections.map(\.serverID))
+        let blocked = ids.intersection(liveIDs)
+        let deletable = ids.subtracting(liveIDs)
+
+        guard !deletable.isEmpty else {
+            setFeedback("Disconnect active VPN before deleting it", isError: true)
+            return
+        }
+
+        store.servers.removeAll { deletable.contains($0.id) }
+        for sid in deletable {
+            store.serverGroupIDs.removeValue(forKey: sid)
+            store.serverUpstreams.removeValue(forKey: sid)
+        }
+        for i in store.routingGroups.indices {
+            if let owner = store.routingGroups[i].activeOwnerServerID, deletable.contains(owner) {
+                store.routingGroups[i].activeOwnerServerID = nil
+            }
+        }
+        if let sel = store.selectedServerID, deletable.contains(sel) {
             store.selectedServerID = allServers.first?.id
         }
+        if let sec = store.secondaryServerID, deletable.contains(sec) {
+            store.secondaryServerID = nil
+        }
+        if let def = store.defaultServerID, deletable.contains(def) {
+            store.defaultServerID = nil
+        }
         saveStore()
+        if !blocked.isEmpty {
+            setFeedback("Deleted \(deletable.count) config(s); \(blocked.count) active skipped")
+        } else {
+            setFeedback("Deleted \(deletable.count) config\(deletable.count == 1 ? "" : "s")")
+        }
+    }
+
+    // MARK: - Manual Config Groups (Organize Servers into Custom Folders)
+
+    @discardableResult
+    func createConfigGroup(name: String) -> VPNConfigGroup? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let grp = VPNConfigGroup(name: trimmed)
+        store.configGroups.append(grp)
+        saveStore()
+        setFeedback("Created config group \(trimmed)")
+        return grp
+    }
+
+    func renameConfigGroup(_ groupID: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = store.configGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        store.configGroups[idx].name = trimmed
+        saveStore()
+        setFeedback("Renamed group to \(trimmed)")
+    }
+
+    func deleteConfigGroup(_ groupID: String) {
+        guard let idx = store.configGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let name = store.configGroups[idx].name
+        store.configGroups.remove(at: idx)
+        var moved = 0
+        for i in store.servers.indices where store.servers[i].groupID == groupID {
+            store.servers[i].groupID = "local"
+            moved += 1
+        }
+        saveStore()
+        setFeedback(moved > 0 ? "Removed \(name) (\(moved) config(s) moved to Local)" : "Removed group \(name)")
+    }
+
+    func moveServers(_ ids: Set<String>, toConfigGroup groupID: String) {
+        guard !ids.isEmpty else { return }
+        let validGroup = groupID == "local"
+            || store.configGroups.contains(where: { $0.id == groupID })
+            || store.subscriptions.contains(where: { $0.id == groupID })
+        guard validGroup else { return }
+        var moved = 0
+        for i in store.servers.indices where ids.contains(store.servers[i].id) {
+            if store.servers[i].groupID != groupID {
+                store.servers[i].groupID = groupID
+                moved += 1
+            }
+        }
+        if moved > 0 {
+            saveStore()
+            let gName = groupID == "local"
+                ? "Local"
+                : (store.configGroups.first(where: { $0.id == groupID })?.name
+                   ?? store.subscriptions.first(where: { $0.id == groupID })?.name
+                   ?? "group")
+            setFeedback("Moved \(moved) config\(moved == 1 ? "" : "s") to \(gName)")
+        }
     }
 
     func importFromClipboard() {
