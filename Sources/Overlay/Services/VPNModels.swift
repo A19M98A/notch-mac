@@ -650,9 +650,16 @@ struct VPNRoutingConflict: Identifiable, Equatable {
     var otherGroupID: String? = nil
 }
 
+/// A manual folder/group for organizing VPN server configs in the Configs list.
+struct VPNConfigGroup: Identifiable, Codable, Equatable {
+    var id: String = "cfggrp_\(UUID().uuidString.prefix(8).lowercased())"
+    var name: String
+}
+
 struct VPNStoreData: Codable {
     var servers: [VPNServerConfig] = []
     var subscriptions: [VPNSubscription] = []
+    var configGroups: [VPNConfigGroup] = []
     var mode: VPNRouteMode = .vpnDefault
     var bypassRules: [VPNRule] = []
     var vpnRules: [VPNRule] = []
@@ -678,6 +685,7 @@ struct VPNStoreData: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         servers = try c.decodeIfPresent([VPNServerConfig].self, forKey: .servers) ?? []
         subscriptions = try c.decodeIfPresent([VPNSubscription].self, forKey: .subscriptions) ?? []
+        configGroups = try c.decodeIfPresent([VPNConfigGroup].self, forKey: .configGroups) ?? []
         mode = try c.decodeIfPresent(VPNRouteMode.self, forKey: .mode) ?? .vpnDefault
         bypassRules = try c.decodeIfPresent([VPNRule].self, forKey: .bypassRules) ?? []
         vpnRules = try c.decodeIfPresent([VPNRule].self, forKey: .vpnRules) ?? []

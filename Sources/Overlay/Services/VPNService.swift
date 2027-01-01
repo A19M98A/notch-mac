@@ -1786,6 +1786,65 @@ esac
         }
     }
 
+    // MARK: - Manual Config Groups (Organize Servers into Custom Folders)
+
+    @discardableResult
+    func createConfigGroup(name: String) -> VPNConfigGroup? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let grp = VPNConfigGroup(name: trimmed)
+        store.configGroups.append(grp)
+        saveStore()
+        setFeedback("Created config group \(trimmed)")
+        return grp
+    }
+
+    func renameConfigGroup(_ groupID: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = store.configGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        store.configGroups[idx].name = trimmed
+        saveStore()
+        setFeedback("Renamed group to \(trimmed)")
+    }
+
+    func deleteConfigGroup(_ groupID: String) {
+        guard let idx = store.configGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let name = store.configGroups[idx].name
+        store.configGroups.remove(at: idx)
+        var moved = 0
+        for i in store.servers.indices where store.servers[i].groupID == groupID {
+            store.servers[i].groupID = "local"
+            moved += 1
+        }
+        saveStore()
+        setFeedback(moved > 0 ? "Removed \(name) (\(moved) config(s) moved to Local)" : "Removed group \(name)")
+    }
+
+    func moveServers(_ ids: Set<String>, toConfigGroup groupID: String) {
+        guard !ids.isEmpty else { return }
+        let validGroup = groupID == "local"
+            || store.configGroups.contains(where: { $0.id == groupID })
+            || store.subscriptions.contains(where: { $0.id == groupID })
+        guard validGroup else { return }
+        var moved = 0
+        for i in store.servers.indices where ids.contains(store.servers[i].id) {
+            if store.servers[i].groupID != groupID {
+                store.servers[i].groupID = groupID
+                moved += 1
+            }
+        }
+        if moved > 0 {
+            saveStore()
+            let gName = groupID == "local"
+                ? "Local"
+                : (store.configGroups.first(where: { $0.id == groupID })?.name
+                   ?? store.subscriptions.first(where: { $0.id == groupID })?.name
+                   ?? "group")
+            setFeedback("Moved \(moved) config\(moved == 1 ? "" : "s") to \(gName)")
+        }
+    }
+
     func importFromClipboard() {
         guard let raw = NSPasteboard.general.string(forType: .string) else {
             setFeedback("Clipboard is empty", isError: true)

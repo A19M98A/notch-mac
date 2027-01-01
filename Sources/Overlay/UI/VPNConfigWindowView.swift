@@ -61,6 +61,10 @@ struct VPNConfigWindowView: View {
     @State private var selectedConfigIDs: Set<String> = []
     @State private var pendingDeleteConfigIDs: Set<String> = []
     @State private var showDeleteConfigsAlert: Bool = false
+    @State private var showConfigGroupSheet: Bool = false
+    @State private var editingConfigGroupID: String? = nil
+    @State private var configGroupDraftName: String = ""
+    @State private var pendingMoveToNewGroupIDs: Set<String> = []
 
     // Add Subscription Sheet state
     @State private var subName: String = ""
@@ -250,6 +254,28 @@ struct VPNConfigWindowView: View {
                         selectedGroupID = created.id
                     }
                     showGroupEditorSheet = false
+                }
+            )
+        }
+        .sheet(isPresented: $showConfigGroupSheet) {
+            ConfigGroupEditorSheet(
+                isEditing: editingConfigGroupID != nil,
+                name: $configGroupDraftName,
+                onCancel: {
+                    pendingMoveToNewGroupIDs.removeAll()
+                    showConfigGroupSheet = false
+                },
+                onSave: {
+                    if let gid = editingConfigGroupID {
+                        vpnService.renameConfigGroup(gid, name: configGroupDraftName)
+                    } else if let created = vpnService.createConfigGroup(name: configGroupDraftName) {
+                        if !pendingMoveToNewGroupIDs.isEmpty {
+                            vpnService.moveServers(pendingMoveToNewGroupIDs, toConfigGroup: created.id)
+                            selectedConfigIDs.subtract(pendingMoveToNewGroupIDs)
+                            pendingMoveToNewGroupIDs.removeAll()
+                        }
+                    }
+                    showConfigGroupSheet = false
                 }
             )
         }
@@ -474,21 +500,35 @@ struct VPNConfigWindowView: View {
                     activeConnectionsPanel
                 }
 
-                // 0.5 Multi-select / bulk delete toolbar
-                if !vpnService.store.servers.isEmpty {
-                    configsSelectionToolbar
-                }
+                // 0.5 Multi-select / bulk delete / manual config group toolbar
+                configsSelectionToolbar
 
-                // 1. Local Configs Group
-                let localServers = sorted(vpnService.store.servers.filter { $0.groupID == "local" })
+                // 1. Local Configs Group (includes any ungrouped / orphaned configs)
+                let knownGroupIDs: Set<String> = Set(vpnService.store.configGroups.map(\.id) + vpnService.store.subscriptions.map(\.id))
+                let localServers = sorted(vpnService.store.servers.filter { $0.groupID == "local" || !knownGroupIDs.contains($0.groupID) })
                 groupSection(
                     id: "local",
                     title: "Local",
                     count: localServers.count,
                     subtitle: localServers.isEmpty ? "Click + Add to paste or create a server" : "Manual & clipboard configs",
                     servers: localServers,
-                    subscription: nil
+                    subscription: nil,
+                    configGroup: nil
                 )
+
+                // 1.5 Custom Manual Config Groups
+                ForEach(vpnService.store.configGroups) { cg in
+                    let cgServers = sorted(vpnService.store.servers.filter { $0.groupID == cg.id })
+                    groupSection(
+                        id: cg.id,
+                        title: cg.name,
+                        count: cgServers.count,
+                        subtitle: cgServers.isEmpty ? "Empty — move configs here" : "Custom group",
+                        servers: cgServers,
+                        subscription: nil,
+                        configGroup: cg
+                    )
+                }
 
                 // 2. Subscription Groups
                 ForEach(vpnService.store.subscriptions) { sub in
@@ -499,7 +539,8 @@ struct VPNConfigWindowView: View {
                         count: subServers.count,
                         subtitle: sub.lastUpdated.map { "Updated \($0.formatted(date: .abbreviated, time: .shortened))" } ?? sub.url,
                         servers: subServers,
-                        subscription: sub
+                        subscription: sub,
+                        configGroup: nil
                     )
                 }
 
@@ -511,7 +552,8 @@ struct VPNConfigWindowView: View {
                         count: vpnService.systemVPNs.count,
                         subtitle: "macOS NetworkExtension",
                         servers: vpnService.systemVPNs,
-                        subscription: nil
+                        subscription: nil,
+                        configGroup: nil
                     )
                 }
             }
@@ -547,6 +589,45 @@ struct VPNConfigWindowView: View {
 
                 Spacer()
 
+                Menu {
+                    Button("Local") {
+                        vpnService.moveServers(validSelected, toConfigGroup: "local")
+                        selectedConfigIDs.removeAll()
+                    }
+                    if !vpnService.store.configGroups.isEmpty {
+                        Divider()
+                        ForEach(vpnService.store.configGroups) { cg in
+                            Button(cg.name) {
+                                vpnService.moveServers(validSelected, toConfigGroup: cg.id)
+                                selectedConfigIDs.removeAll()
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("+ New Group…") {
+                        editingConfigGroupID = nil
+                        configGroupDraftName = ""
+                        pendingMoveToNewGroupIDs = validSelected
+                        showConfigGroupSheet = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Move (\(validSelected.count))")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(validSelected.isEmpty ? Color.white.opacity(0.06) : Color.cyan.opacity(0.20)))
+                    .foregroundStyle(validSelected.isEmpty ? Color.white.opacity(0.32) : .cyan)
+                    .contentShape(Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(validSelected.isEmpty)
+
                 Button {
                     pendingDeleteConfigIDs = validSelected
                     showDeleteConfigsAlert = true
@@ -581,15 +662,15 @@ struct VPNConfigWindowView: View {
             } else {
                 Spacer()
                 Button {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isSelectingConfigs = true
-                        selectedConfigIDs.removeAll()
-                    }
+                    editingConfigGroupID = nil
+                    configGroupDraftName = ""
+                    pendingMoveToNewGroupIDs.removeAll()
+                    showConfigGroupSheet = true
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "checkmark.circle")
+                        Image(systemName: "folder.badge.plus")
                             .font(.system(size: 10, weight: .semibold))
-                        Text("Select")
+                        Text("Group")
                             .font(.system(size: 10, weight: .semibold))
                     }
                     .padding(.horizontal, 9)
@@ -599,7 +680,30 @@ struct VPNConfigWindowView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("Select multiple configs to delete")
+                .help("Create a manual config group")
+
+                if !vpnService.store.servers.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            isSelectingConfigs = true
+                            selectedConfigIDs.removeAll()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Select")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Select multiple configs to move or delete")
+                }
             }
         }
         .padding(.horizontal, 2)
@@ -676,7 +780,8 @@ struct VPNConfigWindowView: View {
         count: Int,
         subtitle: String,
         servers: [VPNServerConfig],
-        subscription: VPNSubscription?
+        subscription: VPNSubscription?,
+        configGroup: VPNConfigGroup?
     ) -> some View {
         let isCollapsed = collapsedGroups.contains(id)
 
@@ -756,6 +861,37 @@ struct VPNConfigWindowView: View {
                         }
                         .buttonStyle(.plain)
                         .help("Delete subscription")
+                    } else if let cg = configGroup {
+                        if !servers.isEmpty {
+                            Button { vpnService.pingServers(in: cg.id) } label: {
+                                Image(systemName: "speedometer")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.cyan)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Ping group")
+                        }
+                        Button {
+                            editingConfigGroupID = cg.id
+                            configGroupDraftName = cg.name
+                            pendingMoveToNewGroupIDs.removeAll()
+                            showConfigGroupSheet = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.72))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Rename group")
+                        Button {
+                            vpnService.deleteConfigGroup(cg.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.red.opacity(0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove group (configs move back to Local)")
                     } else if id == "local" && !servers.isEmpty {
                         Button { vpnService.pingServers(in: "local") } label: {
                             Image(systemName: "speedometer")
@@ -880,6 +1016,47 @@ struct VPNConfigWindowView: View {
                 .fill(rowFill)
                 .overlay(RoundedRectangle(cornerRadius: 11).stroke(rowStroke, lineWidth: 1))
         )
+        .contextMenu {
+            if srv.proto != .systemVPN {
+                Button("Edit") {
+                    isEditingNew = false
+                    editingServer = srv
+                }
+                Button("Copy URI") {
+                    let uri = VPNURIParser.exportURI(for: srv)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(uri, forType: .string)
+                    vpnService.setFeedback("Copied URI for \(srv.displayName)")
+                }
+                Menu("Move to Group") {
+                    Button("Local") {
+                        vpnService.moveServers([srv.id], toConfigGroup: "local")
+                    }
+                    if !vpnService.store.configGroups.isEmpty {
+                        Divider()
+                        ForEach(vpnService.store.configGroups) { cg in
+                            Button(cg.name) {
+                                vpnService.moveServers([srv.id], toConfigGroup: cg.id)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("+ New Group…") {
+                        editingConfigGroupID = nil
+                        configGroupDraftName = ""
+                        pendingMoveToNewGroupIDs = [srv.id]
+                        showConfigGroupSheet = true
+                    }
+                }
+                if vpnService.activeConnection(for: srv.id) == nil {
+                    Divider()
+                    Button("Delete", role: .destructive) {
+                        pendingDeleteConfigIDs = [srv.id]
+                        showDeleteConfigsAlert = true
+                    }
+                }
+            }
+        }
     }
 
     private func toggleConfigSelection(_ serverID: String) {
@@ -3900,6 +4077,37 @@ private struct GroupRuleRowView: View {
             Button(rule.enabled ? "Disable" : "Enable", action: onToggle)
             Button("Delete", role: .destructive, action: onDelete)
         }
+    }
+}
+
+private struct ConfigGroupEditorSheet: View {
+    let isEditing: Bool
+    @Binding var name: String
+    let onCancel: () -> Void
+    let onSave: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(isEditing ? "Rename Config Group" : "New Config Group")
+                .font(.system(size: 15, weight: .bold))
+            TextField("Group name (e.g. Europe, Work, Backup)", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        onSave()
+                    }
+                }
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                Button(isEditing ? "Save" : "Create", action: onSave)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 330)
+        .preferredColorScheme(.dark)
     }
 }
 
