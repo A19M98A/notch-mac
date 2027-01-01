@@ -690,7 +690,8 @@ esac
            let matched = members.first(where: { $0.serverID == pref }) {
             return matched
         }
-        return members.first(where: \.isDefault) ?? members.first
+        // Default to the most recently connected VPN in this group
+        return members.last
     }
 
     func setDefaultRouteGroup(_ groupID: String) {
@@ -892,11 +893,25 @@ esac
         }
     }
 
-    /// Detects exact duplicate rules across groups, overlapping suffix overrides,
-    /// multiple connected VPNs sharing the same group, and active OpenConnect gateway rules.
+    /// Detects real routing conflicts:
+    /// - Exact duplicates across groups (noting which group wins — last connected between two active VPN groups).
+    /// - Overlapping rules ONLY when two *non-Direct* VPN groups both have a live connected VPN at the same time
+    ///   (having `*.iust.ac.ir` in a VPN group override `*.ir` in Direct / Bypass is intentional and NOT warned).
+    /// - Multiple simultaneously connected VPNs assigned to the same group (last connected owns traffic by default).
+    /// - Rules matching an active OpenConnect / FortiClient gateway host.
     func detectRoutingConflicts() -> [VPNRoutingConflict] {
         var conflicts: [VPNRoutingConflict] = []
         let groups = store.routingGroups
+
+        var connectOrderByGroupID: [String: Int] = [:]
+        for (idx, conn) in activeConnections.enumerated() {
+            let gid = groupID(for: conn.serverID)
+            connectOrderByGroupID[gid] = idx + 1
+        }
+        func liveOrder(_ g: VPNRoutingGroup) -> Int? {
+            guard !g.isDirect else { return nil }
+            return connectOrderByGroupID[g.id]
+        }
 
         // 1. Exact duplicate rules enabled across DIFFERENT groups
         var seenTargets: [String: (group: VPNRoutingGroup, rule: VPNRule)] = [:]
@@ -905,12 +920,23 @@ esac
                 let key = Self.normalizeRuleTarget(r.target).lowercased()
                 guard !key.isEmpty else { continue }
                 if let prev = seenTargets[key], prev.group.id != g.id {
-                    let winner = (!g.isDirect && prev.group.isDirect) ? g.name : prev.group.name
+                    let orderA = liveOrder(prev.group)
+                    let orderB = liveOrder(g)
+                    let winner: String
+                    if let oA = orderA, let oB = orderB {
+                        winner = oB >= oA ? "\(g.name) (last connected)" : "\(prev.group.name) (last connected)"
+                    } else if !g.isDirect && prev.group.isDirect {
+                        winner = g.name
+                    } else if g.isDirect && !prev.group.isDirect {
+                        winner = prev.group.name
+                    } else {
+                        winner = g.name
+                    }
                     conflicts.append(VPNRoutingConflict(
                         id: "dup_\(key)_\(prev.group.id)_\(g.id)",
                         severity: .error,
                         title: "Duplicate rule: \(r.target)",
-                        detail: "In both \(prev.group.name) & \(g.name) — \(winner) wins on tie.",
+                        detail: "In both \(prev.group.name) & \(g.name) — \(winner) wins.",
                         ruleID: r.id,
                         groupID: g.id,
                         otherGroupID: prev.group.id
@@ -921,27 +947,31 @@ esac
             }
         }
 
-        // 2. Overlapping domain suffix rules across groups (informational override warning)
-        let suffixEntries: [(group: VPNRoutingGroup, rule: VPNRule, suffix: String)] = groups.flatMap { g in
-            g.rules.compactMap { r -> (VPNRoutingGroup, VPNRule, String)? in
+        // 2. Overlapping domain suffix rules ONLY when BOTH groups are non-Direct VPN groups with live connections.
+        //    (e.g. `*.iust.ac.ir` in IUST overriding `*.ir` in Direct / Bypass is intentional — no warning!)
+        let activeVPNSuffixEntries: [(group: VPNRoutingGroup, rule: VPNRule, suffix: String, order: Int)] = groups.compactMap { g -> [(VPNRoutingGroup, VPNRule, String, Int)]? in
+            guard let order = liveOrder(g) else { return nil }
+            return g.rules.compactMap { r in
                 guard r.enabled,
                       case .suffix(let s) = SingBoxDomainMatcher.compile(target: r.target, type: r.type) else {
                     return nil
                 }
-                return (g, r, s)
+                return (g, r, s, order)
             }
-        }
-        for i in suffixEntries.indices {
-            let a = suffixEntries[i]
-            for j in suffixEntries.indices where i != j {
-                let b = suffixEntries[j]
+        }.flatMap { $0 }
+
+        for i in activeVPNSuffixEntries.indices {
+            let a = activeVPNSuffixEntries[i]
+            for j in activeVPNSuffixEntries.indices where i != j {
+                let b = activeVPNSuffixEntries[j]
                 guard a.group.id != b.group.id else { continue }
                 if a.suffix.count > b.suffix.count && a.suffix.hasSuffix(".\(b.suffix)") {
+                    let lastGroup = a.order >= b.order ? a.group.name : b.group.name
                     conflicts.append(VPNRoutingConflict(
                         id: "ovr_\(a.rule.id)_\(b.rule.id)",
                         severity: .warning,
-                        title: "\(a.rule.target) overrides \(b.rule.target)",
-                        detail: "More specific rule in \(a.group.name) beats \(b.group.name).",
+                        title: "\(a.rule.target) (\(a.group.name)) overlaps \(b.rule.target) (\(b.group.name))",
+                        detail: "Both VPN groups connected — \(a.rule.target) wins (specificity); \(lastGroup) wins ties.",
                         ruleID: a.rule.id,
                         groupID: a.group.id,
                         otherGroupID: b.group.id
@@ -961,7 +991,7 @@ esac
                     id: "shared_\(g.id)",
                     severity: .warning,
                     title: "\(live.count) connected VPNs in \(g.name)",
-                    detail: "\(owner?.slotLabel ?? "V1") owns traffic; \(standbyNames) is standby fallback.",
+                    detail: "\(owner?.slotLabel ?? "Last connected") owns traffic by default; \(standbyNames) is standby.",
                     groupID: g.id
                 ))
             }
@@ -994,7 +1024,8 @@ esac
         return conflicts
     }
 
-    /// Returns any higher-specificity or duplicate conflict note for a specific rule row.
+    /// Returns any real duplicate or live VPN-vs-VPN overlap note for a specific rule row.
+    /// Does NOT warn when a VPN group rule intentionally overrides a broader `Direct / Bypass` rule.
     func conflictNote(for rule: VPNRule, inGroup groupID: String) -> (text: String, isError: Bool)? {
         guard rule.enabled else { return nil }
         let key = Self.normalizeRuleTarget(rule.target).lowercased()
@@ -1005,9 +1036,15 @@ esac
                 }
             }
         }
+        guard let thisGroup = routingGroup(id: groupID),
+              !thisGroup.isDirect,
+              activeOwnerConnection(forGroup: groupID) != nil else {
+            return nil
+        }
         if case .suffix(let sub) = SingBoxDomainMatcher.compile(target: rule.target, type: rule.type) {
             var bestBase: (groupName: String, suffix: String)? = nil
-            for g in store.routingGroups where g.id != groupID {
+            for g in store.routingGroups where g.id != groupID && !g.isDirect {
+                guard activeOwnerConnection(forGroup: g.id) != nil else { continue }
                 for other in g.rules where other.enabled {
                     guard case .suffix(let base) = SingBoxDomainMatcher.compile(target: other.target, type: other.type) else { continue }
                     if sub.count > base.count && sub.hasSuffix(".\(base)") {
