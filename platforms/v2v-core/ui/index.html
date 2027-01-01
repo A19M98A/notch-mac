@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>v2v — Multi-VPN Manager</title>
+<style>
+  :root {
+    --bg: #0c0d10;
+    --panel: rgba(255,255,255,0.055);
+    --border: rgba(255,255,255,0.10);
+    --text: #f3f4f6;
+    --muted: rgba(243,244,246,0.56);
+    --green: #10b981;
+    --cyan: #06b6d4;
+    --purple: #a855f7;
+    --orange: #f97316;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at top, #171b24, var(--bg) 55%);
+    color: var(--text); min-height: 100vh; padding: 20px;
+  }
+  .shell {
+    max-width: 680px; margin: 0 auto; background: rgba(16,18,24,0.88);
+    border: 1px solid var(--border); border-radius: 20px; padding: 18px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.55); backdrop-filter: blur(20px);
+  }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16px; }
+  .dot { width: 9px; height: 9px; border-radius: 999px; background: rgba(255,255,255,0.3); }
+  .dot.on { background: var(--green); box-shadow: 0 0 10px var(--green); }
+  .badge { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: var(--panel); color: var(--muted); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 14px; }
+  .tab {
+    border: 1px solid transparent; background: var(--panel); color: var(--muted);
+    padding: 7px 14px; border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 12px;
+  }
+  .tab.active { background: rgba(6,182,212,0.2); border-color: rgba(6,182,212,0.45); color: var(--cyan); }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 13px;
+    padding: 11px 13px; margin-bottom: 10px;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .row:last-child { border-bottom: 0; }
+  .btn {
+    border: 0; border-radius: 999px; padding: 5px 12px; font-size: 11px; font-weight: 700;
+    cursor: pointer; background: rgba(255,255,255,0.12); color: var(--text);
+  }
+  .btn.primary { background: rgba(16,185,129,0.22); color: var(--green); }
+  .btn.danger { background: rgba(239,68,68,0.2); color: var(--red); }
+  .btn.chain { background: rgba(168,85,247,0.22); color: var(--purple); }
+  input, select, textarea {
+    background: rgba(0,0,0,0.4); border: 1px solid var(--border); color: var(--text);
+    border-radius: 9px; padding: 7px 10px; font-size: 12px;
+  }
+  .pill { font-size: 10px; padding: 2px 7px; border-radius: 999px; font-weight: 700; }
+  .warn { border-color: rgba(249,115,22,0.4); background: rgba(249,115,22,0.12); }
+  .msg { font-size: 12px; color: var(--cyan); margin-bottom: 10px; min-height: 16px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand"><span id="statusDot" class="dot"></span><span>v2v</span><span id="verBadge" class="badge"></span></div>
+    <span id="sbBadge" class="badge">sing-box</span>
+  </header>
+  <div id="msg" class="msg"></div>
+  <div class="tabs">
+    <button class="tab active" data-tab="configs">Configs</button>
+    <button class="tab" data-tab="rules">Routing Groups</button>
+    <button class="tab" data-tab="import">Import</button>
+  </div>
+  <div id="content"></div>
+</div>
+<script>
+let STATE = null;
+let TAB = "configs";
+let SELECTED_GROUP = "direct";
+
+async function api(path, body) {
+  const res = await fetch(path, body ? { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body) } : {});
+  const data = await res.json();
+  if (!res.ok) { showMsg(data.error || "Request failed", true); return null; }
+  STATE = data;
+  render();
+  return data;
+}
+function showMsg(t, isErr) {
+  const el = document.getElementById("msg");
+  el.textContent = t || "";
+  el.style.color = isErr ? "#ef4444" : "#06b6d4";
+}
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+document.querySelectorAll(".tab").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
+  b.classList.add("active");
+  TAB = b.dataset.tab;
+  render();
+});
+
+function render() {
+  if (!STATE) return;
+  const active = STATE.active || [];
+  document.getElementById("statusDot").className = "dot" + (active.length ? " on" : "");
+  document.getElementById("verBadge").textContent = `${STATE.version} · ${STATE.os}/${STATE.arch}`;
+  document.getElementById("sbBadge").textContent = STATE.singBoxFound ? "sing-box ready" : "sing-box missing";
+  const box = document.getElementById("content");
+  if (TAB === "configs") renderConfigs(box);
+  else if (TAB === "rules") renderRules(box);
+  else renderImport(box);
+}
+
+function renderConfigs(box) {
+  const active = STATE.active || [];
+  const servers = (STATE.store && STATE.store.servers) || [];
+  const groups = (STATE.store && STATE.store.routingGroups) || [];
+  const grpMap = Object.fromEntries(groups.map(g => [g.id, g]));
+  let html = "";
+  if (active.length) {
+    html += `<div class="card"><div class="row"><strong>Active Connections (${active.length})</strong><button class="btn danger" onclick="api('/api/disconnect',{})">Disconnect All</button></div>`;
+    for (const c of active) {
+      const via = c.upstream && c.upstream.kind === "vpn" ? `Via ${esc(c.upstream.serverID.slice(0,8))}` : "System Network";
+      html += `<div class="row"><div><strong>V${c.slotIndex} · ${esc(c.serverName)}</strong> <span class="pill" style="background:rgba(249,115,22,0.2);color:#f97316">${via}</span></div><button class="btn danger" onclick="api('/api/disconnect',{serverID:'${esc(c.serverID)}'})">Disconnect</button></div>`;
+    }
+    html += `</div>`;
+  }
+  html += `<div class="card"><strong>Servers (${servers.length})</strong>`;
+  if (!servers.length) html += `<div class="row" style="color:var(--muted)">No servers yet — open Import to paste URIs.</div>`;
+  for (const s of servers) {
+    const gid = (STATE.store.serverGroupIDs && STATE.store.serverGroupIDs[s.id]) || "general";
+    const g = grpMap[gid];
+    const parentOpts = active.filter(a => a.serverID !== s.id).map(a => `<option value="${esc(a.serverID)}">Via V${a.slotIndex} · ${esc(a.serverName)}</option>`).join("");
+    html += `<div class="row">
+      <div><strong>${esc(s.remarks || s.address)}</strong> <span class="pill" style="background:rgba(6,182,212,0.2);color:#06b6d4">${esc(s.proto)}</span> ${g ? `<span class="pill" style="background:#${g.colorHex}33;color:#${g.colorHex}">${esc(g.name)}</span>` : ""}</div>
+      <div style="display:flex;gap:5px;align-items:center">
+        <select id="up_${esc(s.id)}"><option value="">System Network</option>${parentOpts}</select>
+        <button class="btn primary" onclick="connectSrv('${esc(s.id)}')">Connect</button>
+      </div>
+    </div>`;
+  }
+  html += `</div>`;
+  box.innerHTML = html;
+}
+
+function connectSrv(id) {
+  const sel = document.getElementById("up_" + id);
+  const pid = sel ? sel.value : "";
+  const upstream = pid ? { kind: "vpn", serverID: pid } : { kind: "system" };
+  api("/api/connect", { serverID: id, upstream });
+}
+
+function renderRules(box) {
+  const groups = (STATE.store && STATE.store.routingGroups) || [];
+  const conflicts = STATE.conflicts || [];
+  const defID = STATE.defaultGroupID || "direct";
+  const grp = groups.find(g => g.id === SELECTED_GROUP) || groups[0];
+  let html = `<div class="card"><div class="row"><strong>All Unmatched Traffic</strong>
+    <select onchange="api('/api/default-group',{groupID:this.value})">${groups.map(g => `<option value="${esc(g.id)}" ${g.id===defID?"selected":""}>${esc(g.name)}</option>`).join("")}</select></div></div>`;
+  if (conflicts.length) {
+    html += `<div class="card warn"><strong>Routing Check (${conflicts.length})</strong>${conflicts.map(c => `<div class="row"><div><strong>${esc(c.title)}</strong><div style="font-size:11px;color:var(--muted)">${esc(c.detail)}</div></div></div>`).join("")}</div>`;
+  }
+  html += `<div class="card"><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">` +
+    groups.map(g => `<button class="tab ${grp && g.id===grp.id?"active":""}" onclick="SELECTED_GROUP='${esc(g.id)}';render()">${esc(g.name)} (${(g.rules||[]).length})</button>`).join("") +
+    `<button class="btn chain" onclick="createGrp()">+ Group</button></div>`;
+  if (grp) {
+    html += `<div style="display:flex;gap:6px;margin-bottom:10px"><input id="newRule" style="flex:1" placeholder="Add domain, *.pattern, or IP/CIDR to ${esc(grp.name)}" /><button class="btn primary" onclick="addRule('${esc(grp.id)}')">Add</button></div>`;
+    const rules = grp.rules || [];
+    if (!rules.length) html += `<div style="font-size:12px;color:var(--muted)">No rules in this group yet.</div>`;
+    for (const r of rules) {
+      html += `<div class="row"><span><code>${esc(r.target)}</code> <span class="badge">${esc(r.type)}</span></span><span class="badge">${r.enabled?"ON":"OFF"}</span></div>`;
+    }
+  }
+  html += `</div>`;
+  box.innerHTML = html;
+}
+
+function createGrp() {
+  const name = prompt("New routing group name (e.g. Uni, Work, Gaming):");
+  if (name) api("/api/groups", { name });
+}
+function addRule(groupID) {
+  const target = document.getElementById("newRule").value.trim();
+  if (target) api("/api/rules", { groupID, target });
+}
+
+function renderImport(box) {
+  box.innerHTML = `<div class="card"><strong>Import VPN URIs (VLESS / VMess / Trojan / SS / SSH / HY2 / SOCKS / HTTP)</strong>
+    <textarea id="uriBox" rows="6" style="width:100%;margin:10px 0" placeholder="Paste one or more URIs or a base64 list..."></textarea>
+    <button class="btn primary" onclick="importURIs()">Import to store.json</button></div>`;
+}
+function importURIs() {
+  const text = document.getElementById("uriBox").value;
+  api("/api/import", { text }).then(ok => { if (ok) { showMsg("Imported!"); TAB="configs"; render(); } });
+}
+
+api("/api/state");
+</script>
+</body>
+</html>

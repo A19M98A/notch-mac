@@ -1,0 +1,33 @@
+name: Build v2v iOS (On-Demand)
+
+# Never runs on normal macOS v2v pushes.
+# Run manually via workflow_dispatch (auto-reads latest macOS v2v version) or tag `v2v-ios-v*`.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version override (leave empty to inherit latest macOS v2v version)'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'v2v-ios-v*'
+
+jobs:
+  prepare-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout vpn-standalone
+        uses: actions/checkout@v4
+
+      - name: Resolve Version (Inherit Latest macOS v2v)
+        run: |
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VER="${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v2v-ios-v* ]]; then
+            VER="${GITHUB_REF_NAME#v2v-ios-v}"
+          else
+            VER="$(grep -E '^VERSION=' scripts/build_vpn_app.sh | sed -E 's/.*:-([0-9A-Za-z._-]+)\}.*/\1/')"
+          fi
+          echo "Target iOS v2v version (from macOS): ${VER}"
+          echo "Ready to build SwiftUI + NEPacketTunnelProvider + Libbox.xcframework from platforms/ios/"

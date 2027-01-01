@@ -112,6 +112,22 @@ cd v2v
 ```
 Outputs `dist/v2v.app`, `.dmg`, and `.zip` (Universal `arm64` + `x86_64`, macOS 12.0+).
 
+### v2v Multi-Platform (On-Demand, Inherits Latest macOS Version)
+**macOS (`vpn-standalone` Swift)** is the primary version source. Other platforms are **not** built on every macOS push — trigger them on demand with `./scripts/build_v2v_platform.sh` or their GitHub Actions workflows:
+
+| Platform | Best Stack | Location | On-Demand Tag / Trigger |
+| --- | --- | --- | --- |
+| **macOS** | Native Swift + SwiftUI (primary) | `Sources/` | `v2v-v*` |
+| **Linux** (`amd64`/`arm64`) | Native Go (`v2v-core`) + embedded dark UI + `sing-box` | `platforms/v2v-core`, `platforms/linux` | `v2v-linux-v*` / `workflow_dispatch` |
+| **Windows** (`amd64`/`arm64`) | Native Go (`v2v-core`) + embedded dark UI + `sing-box` (Wintun) | `platforms/v2v-core`, `platforms/windows` | `v2v-windows-v*` / `workflow_dispatch` |
+| **Android** | Kotlin + Jetpack Compose + `libbox` (`VpnService`) | `platforms/android` | `v2v-android-v*` / `workflow_dispatch` |
+| **iOS** | SwiftUI + `NEPacketTunnelProvider` + `Libbox.xcframework` | `platforms/ios` | `v2v-ios-v*` / `workflow_dispatch` |
+
+Build Linux & Windows locally (automatically inherits the latest macOS `v2v` version from `scripts/build_vpn_app.sh`):
+```bash
+./scripts/build_v2v_platform.sh all-desktop   # or: linux | windows
+```
+
 ---
 
 ## License
