@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v2v-*'
+      - '!vpn-*'
   workflow_dispatch:
 
 permissions:
@@ -19,6 +21,10 @@ jobs:
       - name: Determine Release Version & Channel
         id: meta
         run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v2v-* || "${GITHUB_REF}" == refs/tags/vpn-* ]]; then
+            echo "Skipping NotchPulse workflow for standalone VPN tag: ${GITHUB_REF_NAME}" >&2
+            exit 0
+          fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             VER="${TAG#v}"
@@ -29,7 +35,7 @@ jobs:
               echo "prerelease=false" >> "$GITHUB_OUTPUT"
             fi
           else
-            echo "version=1.4.17" >> "$GITHUB_OUTPUT"
+            echo "version=1.4.29" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
